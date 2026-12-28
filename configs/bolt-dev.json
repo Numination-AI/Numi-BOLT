@@ -1,0 +1,50 @@
+{
+  "model_type": "numi_bolt",
+  "architecture": "bolt_hybrid_decoder",
+  "profile": "development_smoke_test",
+  "training": {
+    "initialization": "random",
+    "seed": 20261227,
+    "pretrained_weights": false,
+    "optimizer": "adamw"
+  },
+  "language": {
+    "vocab_size": 8192,
+    "hidden_size": 256,
+    "intermediate_size": 704,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 2048,
+    "normalization": "rmsnorm",
+    "normalization_epsilon": 0.00001,
+    "position_encoding": "rope",
+    "rope_theta": 10000.0,
+    "feed_forward": "swiglu",
+    "attention": {
+      "type": "grouped_query_causal",
+      "pattern": "local_global",
+      "local_window": 256,
+      "global_attention_every_n_layers": 3
+    },
+    "tie_word_embeddings": true
+  },
+  "vision": {
+    "enabled": true,
+    "initialization": "random",
+    "image_size": 224,
+    "patch_size": 16,
+    "hidden_size": 192,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 3,
+    "projection": "learned_linear",
+    "language_hidden_size": 256,
+    "modality_token": "<|image|>"
+  },
+  "serialization": {
+    "format": "numi_checkpoint_v1",
+    "include_optimizer_state": true,
+    "include_tokenizer": true,
+    "checksum": "sha256"
+  }
+}
