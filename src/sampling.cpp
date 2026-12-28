@@ -99,4 +99,29 @@ std::vector<std::size_t> greedy_generate(const Transformer& model, std::vector<s
     return generated;
 }
 
+std::vector<std::size_t> generate(const Transformer& model, std::vector<std::size_t> prompt,
+                                  std::size_t max_new_tokens, std::optional<std::size_t> eos_token_id,
+                                  const SamplingOptions& sampling) {
+    if (prompt.empty()) throw std::invalid_argument("prompt cannot be empty");
+    const ModelConfig& config = model.config();
+    KvCache cache(config.num_layers, config.max_sequence_length);
+    Tensor logits = model.prefill(prompt, cache);
+    const std::size_t vocab = config.vocab_size;
+
+    std::vector<std::size_t> generated;
+    std::size_t length = prompt.size();
+    for (std::size_t step = 0; step < max_new_tokens; ++step) {
+        const std::size_t last_row = (logits.shape()[0] - 1) * vocab;
+        std::vector<float> last_logits(logits.values().begin() + static_cast<std::ptrdiff_t>(last_row),
+                                       logits.values().begin() + static_cast<std::ptrdiff_t>(last_row + vocab));
+        const std::size_t next = sample_token(Tensor({1, vocab}, std::move(last_logits)), sampling);
+        generated.push_back(next);
+        if (eos_token_id.has_value() && next == *eos_token_id) break;
+        if (generated.size() >= max_new_tokens || length >= config.max_sequence_length) break;
+        logits = model.decode_token(next, length, cache);
+        ++length;
+    }
+    return generated;
+}
+
 } // namespace numi

@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(numi_core src/tensor.cpp src/rope.cpp src/attention.cpp src/kv_cache.cpp
                       src/config.cpp src/transformer.cpp src/sampling.cpp src/reasoning.cpp
-                      src/weight_loader.cpp)
+                      src/weight_loader.cpp src/inference.cpp)
 target_include_directories(numi_core PUBLIC include)
 target_compile_features(numi_core PUBLIC cxx_std_20)
 

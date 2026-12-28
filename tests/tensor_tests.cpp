@@ -645,6 +645,150 @@ void test_reasoning_effort() {
     require_throws<std::invalid_argument>(
         [&] { (void)numi::generate_with_effort(model, {}, low, low_options); }, "empty prompt rejected");
 }
+void test_sampled_generate() {
+    const numi::Transformer model = tiny_transformer(true);
+    const numi::ModelConfig& config = model.config();
+    const std::size_t vocab = config.vocab_size;
+
+    // Deterministic per seed.
+    numi::SamplingOptions a;
+    a.seed = 1;
+    numi::SamplingOptions b;
+    b.seed = 1;
+    require(numi::generate(model, {1, 2}, 5, std::nullopt, a) ==
+                numi::generate(model, {1, 2}, 5, std::nullopt, b),
+            "sampled generation deterministic per seed");
+    numi::SamplingOptions c;
+    c.seed = 2;
+    const auto ids = numi::generate(model, {1, 2}, 5, std::nullopt, c);
+    require(ids.size() == 5, "sampled generation produces requested count");
+    for (const std::size_t id : ids) require(id < vocab, "sampled ids within vocab");
+
+    // EOS stop, deterministic: near-zero temperature collapses sampling to argmax,
+    // so the first generated token equals the argmax we select as EOS.
+    const auto eos_logits = model.forward({1});
+    std::size_t argmax = 0;
+    for (std::size_t i = 1; i < vocab; ++i)
+        if (eos_logits.values()[i] > eos_logits.values()[argmax]) argmax = i;
+    const std::size_t eos = argmax;
+    numi::SamplingOptions cold;
+    cold.temperature = 1.0e-30F;
+    cold.seed = 0;
+    const auto stopped = numi::generate(model, {1}, 10, eos, cold);
+    require(stopped.size() == 1 && stopped[0] == eos, "sampled generation stops at eos");
+
+    // top_k=1 behaves like greedy (only the argmax keeps probability).
+    numi::SamplingOptions top1;
+    top1.top_k = 1;
+    top1.seed = 5;
+    const auto tk = numi::generate(model, {1}, 4, std::nullopt, top1);
+    const auto gr = numi::greedy_generate(model, {1}, 4, std::nullopt);
+    require(tk == gr, "top_k=1 sampled matches greedy");
+
+    // KV-cache generation matches full-recompute greedy simulation.
+    const auto cached = numi::greedy_generate(model, {1, 2}, 5, std::nullopt);
+    std::vector<std::size_t> reference_sequence{1, 2};
+    std::vector<std::size_t> reference;
+    for (int step = 0; step < 5; ++step) {
+        const auto logits = model.forward(reference_sequence);
+        const std::size_t offset = (reference_sequence.size() - 1) * config.vocab_size;
+        const numi::Tensor last_row({1, config.vocab_size},
+                                    std::vector<float>(logits.values().begin() +
+                                                           static_cast<std::ptrdiff_t>(offset),
+                                                       logits.values().begin() +
+                                                           static_cast<std::ptrdiff_t>(offset +
+                                                           config.vocab_size)));
+        const std::size_t next = numi::greedy_token(last_row);
+        reference.push_back(next);
+        reference_sequence.push_back(next);
+    }
+    require(cached == reference, "cached sampled-capable generation matches full-recompute");
+
+    // Empty prompt rejected.
+    require_throws<std::invalid_argument>(
+        [&] { (void)numi::generate(model, {}, 3, std::nullopt, numi::SamplingOptions{}); },
+        "sampled generation rejects empty prompt");
+}
+
+void test_reasoning_majority_unanimous() {
+    const numi::Transformer model = tiny_transformer(true);
+
+    // Con temperatura cercana a cero, sample_token colapsa al argmax, por lo
+    // que el pase greedo (0) y los pases sampleados (1, 2) producen todos el
+    // mismo token: mayoría unánime.
+    numi::ReasoningOptions options;
+    options.answer_length = 3;
+    options.seed = 42;
+    options.sampling_temperature = 1.0e-30F;
+
+    numi::ReasoningConfig low = numi::reasoning_config_for(numi::ReasoningEffort::low);
+    const auto result = numi::generate_with_effort(model, {1, 2}, low, options);
+    require(result.report.completed, "unanimous majority completes");
+    require(result.report.passes_used == 3, "low uses all 3 passes");
+    require(result.report.internal_tokens_generated == 9, "unanimous counts 3 passes x 3 tokens");
+
+    const auto greedy = numi::greedy_generate(model, {1, 2}, 3, std::nullopt);
+    require(result.token_ids == greedy, "unanimous majority equals greedy (all argmax)");
+
+    // Reproducibilidad: misma configuracion y seed dan mismo resultado y metrica.
+    const auto result2 = numi::generate_with_effort(model, {1, 2}, low, options);
+    require(result2.token_ids == result.token_ids, "reasoning reproducible per seed");
+    require(result2.report.internal_tokens_generated == result.report.internal_tokens_generated,
+            "reasoning reproducible token count");
+}
+
+void test_reasoning_all_levels_reproducible() {
+    const numi::Transformer model = tiny_transformer(true);
+    const numi::ModelConfig& config = model.config();
+    numi::ReasoningOptions options;
+    options.answer_length = 2;
+    options.seed = 7;
+    options.sampling_temperature = 0.7F;
+
+    for (const numi::ReasoningEffort level :
+         {numi::ReasoningEffort::none, numi::ReasoningEffort::low,
+          numi::ReasoningEffort::medium, numi::ReasoningEffort::high,
+          numi::ReasoningEffort::max}) {
+        numi::ReasoningConfig cfg = numi::reasoning_config_for(level);
+        const auto r1 = numi::generate_with_effort(model, {1, 2}, cfg, options);
+        const auto r2 = numi::generate_with_effort(model, {1, 2}, cfg, options);
+        require(r1.token_ids == r2.token_ids, "all levels deterministic per seed");
+        require(r1.report.passes_used == r2.report.passes_used, "all levels reproducible pass count");
+        for (const std::size_t id : r1.token_ids) require(id < config.vocab_size, "reasoning tokens within vocab");
+    }
+}
+
+void test_reasoning_extreme_seed() {
+    const numi::Transformer model = tiny_transformer(true);
+    numi::ReasoningOptions options;
+    options.answer_length = 2;
+    options.seed = std::numeric_limits<std::uint64_t>::max();
+    options.sampling_temperature = 0.7F;
+
+    numi::ReasoningConfig low = numi::reasoning_config_for(numi::ReasoningEffort::low);
+    const auto r1 = numi::generate_with_effort(model, {1, 2}, low, options);
+    const auto r2 = numi::generate_with_effort(model, {1, 2}, low, options);
+    require(r1.token_ids == r2.token_ids, "extreme seed deterministic");
+    require(!r1.token_ids.empty(), "extreme seed produces tokens");
+}
+
+void test_reasoning_exact_budget() {
+    const numi::Transformer model = tiny_transformer(true);
+    numi::ReasoningOptions options;
+    options.answer_length = 2;
+    options.seed = 5;
+    options.sampling_temperature = 0.7F;
+
+    // low: 3 pases x 2 tokens = 6 tokens internos exactamente.
+    numi::ReasoningConfig exact = numi::reasoning_config_for(numi::ReasoningEffort::low);
+    exact.max_internal_tokens = 6;
+    const auto result = numi::generate_with_effort(model, {1, 2}, exact, options);
+    require(result.report.completed, "exact budget completes all passes");
+    require(result.report.passes_used == 3, "exact budget uses all passes");
+    require(result.report.internal_tokens_generated == 6, "exact budget consumes all tokens");
+    require(!result.report.budget_exhausted, "exact budget not exhausted");
+}
+
 void test_validation() {
     using numi::Tensor;
     require_throws<std::invalid_argument>([] { Tensor({}, {}); }, "empty shape rejected");
@@ -696,7 +840,9 @@ int main() {
         test_seeded_initialization(); test_matmul(); test_rms_norm(); test_add();
         test_transpose_multiply_silu(); test_softmax(); test_rope(); test_attention();
         test_kv_cache(); test_config(); test_transformer_and_sampling(); test_incremental_decoding();
-        test_reasoning_effort(); test_validation();
+        test_sampled_generate(); test_reasoning_effort(); test_reasoning_majority_unanimous();
+        test_reasoning_all_levels_reproducible(); test_reasoning_extreme_seed();
+        test_reasoning_exact_budget(); test_validation();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
     std::cout << "Numi-BOLT core tests passed\n";

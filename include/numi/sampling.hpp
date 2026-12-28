@@ -39,4 +39,16 @@ struct SamplingOptions {
                                                        std::size_t max_new_tokens,
                                                        std::optional<std::size_t> eos_token_id);
 
+// Sampled autoregressive generation with KV-cache reuse: the prompt is
+// prefilled once, then each generated token is decoded incrementally using
+// sample_token. Stops early when eos_token_id is produced, and stops when
+// the context is full. Returns only the generated ids. Deterministic for a
+// given seed. Throws std::invalid_argument on an empty prompt or invalid
+// sampling options.
+[[nodiscard]] std::vector<std::size_t> generate(const Transformer& model,
+                                                std::vector<std::size_t> prompt,
+                                                std::size_t max_new_tokens,
+                                                std::optional<std::size_t> eos_token_id,
+                                                const SamplingOptions& sampling);
+
 } // namespace numi
