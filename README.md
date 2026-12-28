@@ -27,7 +27,7 @@ The development smoke-test profile is [configs/bolt-dev.json](configs/bolt-dev.j
 
 ## Current status
 
-The repository currently contains a C++20 tensor foundation: deterministic random initialization, tensor storage, rank-2 matrix multiplication, addition, RMSNorm, and numerical smoke tests. It does **not** yet contain a complete Transformer, autograd, AdamW, trained tokenizer, vision tower, or trained checkpoint. No usable model weights are claimed to exist.
+The repository currently contains a C++20 tensor foundation: deterministic random initialization, tensor storage, rank-2 matrix multiplication, transpose, addition, multiplication, SiLU, RMSNorm, stable softmax, and numerical tests. Phase-by-phase engine status and blockers are tracked in `docs/ENGINE_PROGRESS.md`. It does **not** yet contain a complete Transformer, autograd, AdamW, trained tokenizer, vision tower, or trained checkpoint. No usable model weights are claimed to exist.
 
 ## Build and test
 

@@ -1,14 +1,81 @@
+#include "numi/attention.hpp"
+#include "numi/config.hpp"
+#include "numi/kv_cache.hpp"
+#include "numi/rope.hpp"
+#include "numi/sampling.hpp"
 #include "numi/tensor.hpp"
+#include "numi/transformer.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) { std::cerr << "FAILED: " << message << '\n'; std::exit(EXIT_FAILURE); }
+}
+template <typename Exception, typename Fn>
+void require_throws(Fn&& fn, const char* message) {
+    bool thrown = false;
+    try { fn(); } catch (const Exception&) { thrown = true; }
+    require(thrown, message);
+}
+bool near(float actual, double expected, double tolerance = 1.0e-5) {
+    return std::abs(static_cast<double>(actual) - expected) < tolerance;
+}
+numi::Tensor filled(std::vector<std::size_t> shape, float value) {
+    std::size_t count = 1;
+    for (const std::size_t dim : shape) count *= dim;
+    return numi::Tensor(std::move(shape), std::vector<float>(count, value));
+}
+numi::ModelConfig tiny_config() {
+    numi::ModelConfig config;
+    config.vocab_size = 11;
+    config.hidden_size = 8;
+    config.intermediate_size = 16;
+    config.num_layers = 2;
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.max_sequence_length = 16;
+    config.tie_word_embeddings = true;
+    return config;
+}
+numi::DecoderWeights tiny_layer_weights(const numi::ModelConfig& config, std::uint64_t seed) {
+    const std::size_t hidden = config.hidden_size;
+    const std::size_t kv_width = config.num_key_value_heads * config.head_dim();
+    return numi::DecoderWeights{
+        filled({hidden}, 1.0F),
+        numi::Tensor::random_normal({hidden, hidden}, 0.1F, seed),
+        numi::Tensor::random_normal({hidden, kv_width}, 0.1F, seed + 1),
+        numi::Tensor::random_normal({hidden, kv_width}, 0.1F, seed + 2),
+        numi::Tensor::random_normal({hidden, hidden}, 0.1F, seed + 3),
+        filled({hidden}, 1.0F),
+        numi::Tensor::random_normal({hidden, config.intermediate_size}, 0.1F, seed + 4),
+        numi::Tensor::random_normal({hidden, config.intermediate_size}, 0.1F, seed + 5),
+        numi::Tensor::random_normal({config.intermediate_size, hidden}, 0.1F, seed + 6),
+    };
+}
+numi::Transformer tiny_transformer(bool tied) {
+    numi::ModelConfig config = tiny_config();
+    config.tie_word_embeddings = tied;
+    std::vector<numi::DecoderWeights> layers;
+    for (std::size_t layer = 0; layer < config.num_layers; ++layer)
+        layers.push_back(tiny_layer_weights(config, 200 + 10 * layer));
+    const std::optional<numi::Tensor> lm_head =
+        tied ? std::nullopt
+             : std::optional<numi::Tensor>(
+                   numi::Tensor::random_normal({config.hidden_size, config.vocab_size}, 0.1F, 300));
+    numi::TransformerWeights weights{
+        numi::Tensor::random_normal({config.vocab_size, config.hidden_size}, 0.1F, 100),
+        std::move(layers),
+        filled({config.hidden_size}, 1.0F),
+        lm_head,
+    };
+    return numi::Transformer(config, std::move(weights));
 }
 void test_seeded_initialization() {
     const auto a = numi::Tensor::random_normal({4, 8}, 0.02F, 1234);
@@ -30,10 +97,328 @@ void test_rms_norm() {
     const auto output = input.rms_norm();
     require(output.shape() == input.shape(), "RMSNorm preserves shape");
     for (const float value : output.values()) require(std::isfinite(value), "RMSNorm is finite");
+    // Hand-computed: row {1,2,3}, mean(x^2)=14/3, eps=1e-5.
+    const double scale = 1.0 / std::sqrt(14.0 / 3.0 + 1.0e-5);
+    require(near(output.values()[0], 1.0 * scale), "RMSNorm first value");
+    require(near(output.values()[2], 3.0 * scale), "RMSNorm third value");
+    // Large values: float square (1e40) overflows float32; result must not be zero.
+    const numi::Tensor large({1, 2}, {1.0e20F, -1.0e20F});
+    const auto large_output = large.rms_norm();
+    require(near(large_output.values()[0], 1.0), "RMSNorm large positive value");
+    require(near(large_output.values()[1], -1.0), "RMSNorm large negative value");
+    // Width-1 row.
+    const numi::Tensor single({1, 1}, {5.0F});
+    require(near(single.rms_norm().values()[0], 5.0 / std::sqrt(25.0 + 1.0e-5)), "RMSNorm width-1 value");
+    // Learned gain: ones reproduce unweighted RMSNorm; {2,1,0.5} scales columns.
+    const auto gained = input.rms_norm(numi::Tensor({3}, {2.0F, 1.0F, 0.5F}));
+    require(near(gained.values()[0], 2.0 * scale), "weighted RMSNorm first value");
+    require(near(gained.values()[1], 2.0 * scale), "weighted RMSNorm second value");
+    require(near(gained.values()[2], 1.5 * scale), "weighted RMSNorm third value");
+    require_throws<std::invalid_argument>([&] { (void)input.rms_norm(numi::Tensor({2}, {1, 1})); },
+                                           "weighted RMSNorm bad weight shape rejected");
+    require_throws<std::invalid_argument>([&] { (void)input.rms_norm(numi::Tensor({1, 3}, {1, 1, 1})); },
+                                           "weighted RMSNorm rank-2 weight rejected");
+}
+void test_add() {
+    const numi::Tensor a({2, 2}, {1, -2, 3, 4});
+    const numi::Tensor b({2, 2}, {10, 20, -30, 0.5F});
+    const auto c = a.add(b);
+    require(c.shape() == a.shape(), "add preserves shape");
+    require(near(c.values()[0], 11.0), "add first value");
+    require(near(c.values()[2], -27.0), "add third value");
+    require(near(c.values()[3], 4.5), "add last value");
+}
+void test_transpose_multiply_silu() {
+    const numi::Tensor a({2, 3}, {1, 2, 3, 4, 5, 6});
+    const auto t = a.transpose();
+    require(t.shape() == std::vector<std::size_t>({3, 2}), "transpose shape");
+    require(t.values() == std::vector<float>({1, 4, 2, 5, 3, 6}), "transpose values");
+    require(a.transpose().transpose().values() == a.values(), "transpose is an involution");
+    require_throws<std::invalid_argument>([] { (void)numi::Tensor({3}, {1, 2, 3}).transpose(); },
+                                           "transpose rejects rank-1");
+    const numi::Tensor b({2, 3}, {10, 0.5F, -2, 3, 1, 4});
+    const auto product = a.multiply(b);
+    require(product.shape() == a.shape(), "multiply preserves shape");
+    require(near(product.values()[0], 10.0), "multiply first value");
+    require(near(product.values()[4], 5.0), "multiply fifth value");
+    require(near(product.values()[5], 24.0), "multiply last value");
+    require_throws<std::invalid_argument>([&] { (void)a.multiply(numi::Tensor({3, 2}, {1, 2, 3, 4, 5, 6})); },
+                                           "multiply shape mismatch rejected");
+    // silu(0)=0, silu(1)=1/(1+e^-1), silu(-1)=-1/(1+e^1); large magnitudes saturate.
+    const auto activated = numi::Tensor({1, 5}, {0.0F, 1.0F, -1.0F, 20.0F, -20.0F}).silu();
+    require(near(activated.values()[0], 0.0), "silu(0)");
+    require(near(activated.values()[1], 0.7310585786), "silu(1)");
+    require(near(activated.values()[2], -0.2689414214), "silu(-1)");
+    require(near(activated.values()[3], 20.0), "silu(20) saturates to identity");
+    require(near(activated.values()[4], 0.0), "silu(-20) saturates to zero");
+    const auto difference = a.subtract(b);
+    require(near(difference.values()[0], -9.0), "subtract first value");
+    require(near(difference.values()[5], 2.0), "subtract last value");
+    require_throws<std::invalid_argument>([&] { (void)a.subtract(numi::Tensor({3, 2}, {1, 2, 3, 4, 5, 6})); },
+                                           "subtract shape mismatch rejected");
+    const auto scaled = a.scale(2.0F);
+    require(near(scaled.values()[5], 12.0), "scale last value");
+    require_throws<std::invalid_argument>([&] { (void)a.scale(std::numeric_limits<float>::infinity()); },
+                                           "non-finite scale rejected");
+    require_throws<std::invalid_argument>([&] { (void)a.scale(std::numeric_limits<float>::quiet_NaN()); },
+                                           "NaN scale rejected");
+}
+void test_softmax() {
+    const numi::Tensor input({2, 3}, {1, 2, 3, 1000, 1001, 1002});
+    const auto output = input.softmax();
+    require(output.shape() == input.shape(), "softmax preserves shape");
+    // Reference: exp(x - max) / sum(exp(x - max)), computed here from exp() directly.
+    const double e0 = std::exp(-2.0);
+    const double e1 = std::exp(-1.0);
+    const double denom = e0 + e1 + 1.0;
+    require(near(output.values()[0], e0 / denom, 1.0e-6), "softmax first value");
+    require(near(output.values()[2], 1.0 / denom, 1.0e-6), "softmax third value");
+    // Shift-invariance: adding 1000 to every entry changes nothing (stable form).
+    require(near(output.values()[3], output.values()[0], 1.0e-6), "softmax is shift-invariant");
+    require(near(output.values()[5], output.values()[2], 1.0e-6), "softmax large-value last entry");
+    for (std::size_t row = 0; row < 2; ++row) {
+        double sum = 0.0;
+        for (std::size_t col = 0; col < 3; ++col) sum += output.values()[row * 3 + col];
+        require(near(static_cast<float>(sum), 1.0, 1.0e-6), "softmax rows sum to one");
+    }
+    const auto uniform = numi::Tensor({1, 3}, {5, 5, 5}).softmax();
+    for (const float value : uniform.values()) require(near(value, 1.0 / 3.0, 1.0e-6), "softmax uniform row");
+    // Last dimension on a rank-3 tensor.
+    const auto rank3 = numi::Tensor({1, 2, 2}, {0, 0, 1, 3}).softmax();
+    require(near(rank3.values()[1], 0.5, 1.0e-6), "softmax rank-3 uniform pair");
+    require(near(rank3.values()[3], 1.0 / (1.0 + std::exp(-2.0)), 1.0e-6), "softmax rank-3 last value");
+}
+void test_rope() {
+    using numi::RopePairing;
+    const numi::Tensor x({2, 2}, {1, 0, 0, 1});
+    const auto rotated = numi::apply_rope(x, 2, 0, 10000.0, RopePairing::interleaved);
+    require(near(rotated.values()[0], 1.0), "rope position 0 first component");
+    require(near(rotated.values()[1], 0.0), "rope position 0 second component");
+    // head_dim=2: pair frequency is 1, so position 1 rotates by one radian.
+    require(near(rotated.values()[2], std::cos(1.0)), "rope position 1 cosine");
+    require(near(rotated.values()[3], std::sin(1.0)), "rope position 1 sine");
+    // start_position shifts every row.
+    const auto shifted = numi::apply_rope(x, 2, 1, 10000.0, RopePairing::interleaved);
+    require(near(shifted.values()[0], std::cos(1.0)), "rope start offset applies to first row");
+    // Pairing conventions disagree on a 4-wide head at position 1 (theta=100:
+    // pair frequencies 1 and 0.1); {1,0,0,0} rotates into different slots.
+    const numi::Tensor wide({1, 4}, {1, 0, 0, 0});
+    const auto interleaved = numi::apply_rope(wide, 1, 1, 100.0, RopePairing::interleaved);
+    require(near(interleaved.values()[0], std::cos(1.0)), "rope interleaved first");
+    require(near(interleaved.values()[1], std::sin(1.0)), "rope interleaved second");
+    require(near(interleaved.values()[2], 0.0), "rope interleaved third");
+    const auto split = numi::apply_rope(wide, 1, 1, 100.0, RopePairing::split_half);
+    require(near(split.values()[0], std::cos(1.0)), "rope split-half first");
+    require(near(split.values()[1], 0.0), "rope split-half second");
+    require(near(split.values()[2], std::sin(1.0)), "rope split-half third");
+    require_throws<std::invalid_argument>(
+        [] { (void)numi::apply_rope(numi::Tensor({1, 3}, {1, 2, 3}), 1, 0, 10000.0, RopePairing::interleaved); },
+        "rope odd head_dim rejected");
+    require_throws<std::invalid_argument>([&] { (void)numi::apply_rope(x, 2, 0, 0.0, RopePairing::interleaved); },
+                                           "rope zero theta rejected");
+    require_throws<std::invalid_argument>([&] { (void)numi::apply_rope(x, 0, 0, 10000.0, RopePairing::interleaved); },
+                                           "rope zero sequence length rejected");
+    require_throws<std::invalid_argument>([&] { (void)numi::apply_rope(x, 3, 0, 10000.0, RopePairing::interleaved); },
+                                           "rope indivisible rows rejected");
+}
+void test_attention() {
+    const numi::Tensor q({2, 2}, {1, 0, 0, 1});
+    const numi::Tensor k({2, 2}, {1, 0, 0, 1});
+    const numi::Tensor v({2, 2}, {10, 0, 0, 20});
+    numi::AttentionOptions options;
+    options.causal = false;
+    const auto out = numi::attention(q, k, v, 2, options);
+    // Row 0 scores: {1/sqrt(2), 0}; softmax weights from exp() directly.
+    const double w0 = std::exp(1.0 / std::sqrt(2.0)) / (std::exp(1.0 / std::sqrt(2.0)) + 1.0);
+    require(near(out.values()[0], w0 * 10.0, 1.0e-5), "attention row 0 weighted value");
+    require(near(out.values()[1], (1.0 - w0) * 20.0, 1.0e-5), "attention row 0 second component");
+    // Causal: row 0 cannot see key 1, so changing v row 1 leaves row 0 untouched.
+    const numi::Tensor v_changed({2, 2}, {10, 0, 99, 99});
+    const auto causal_out = numi::attention(q, k, v_changed, 2, {});
+    require(near(causal_out.values()[0], 10.0), "causal row 0 sees only key 0");
+    require(near(causal_out.values()[1], 0.0), "causal row 0 second component");
+    // Incremental equivalence: last query alone with offset equals full row 2.
+    const numi::Tensor q3({3, 2}, {1, 0, 0, 1, 1, 1});
+    const numi::Tensor k3({3, 2}, {1, 0, 0, 1, 2, 0});
+    const numi::Tensor v3({3, 2}, {10, 0, 0, 20, 5, 5});
+    const auto full = numi::attention(q3, k3, v3, 2, {});
+    numi::AttentionOptions incremental;
+    incremental.query_position_offset = 2;
+    const auto last_only = numi::attention(numi::Tensor({1, 2}, {1, 1}), k3, v3, 2, incremental);
+    require(near(last_only.values()[0], full.values()[4]), "incremental query matches full row");
+    require(near(last_only.values()[1], full.values()[5]), "incremental query matches full row second");
+    // GQA: 2 query heads share 1 KV head; a single key row passes V through.
+    const auto grouped = numi::attention(numi::Tensor({1, 4}, {1, 0, 0, 1}), numi::Tensor({1, 2}, {1, 1}),
+                                         numi::Tensor({1, 2}, {4, 8}), 2, {});
+    require(grouped.values() == std::vector<float>({4, 8, 4, 8}), "gqa broadcasts the kv head to both query heads");
+    require_throws<std::invalid_argument>(
+        [] { (void)numi::attention(numi::Tensor({1, 4}, {1, 0, 0, 1}), numi::Tensor({1, 6}, {1, 0, 0, 1, 0, 0}),
+                                   numi::Tensor({1, 6}, {1, 0, 0, 1, 0, 0}), 2, {}); },
+        "attention non-dividing head counts rejected");
+    require_throws<std::invalid_argument>(
+        [&] { (void)numi::attention(q, k, numi::Tensor({2, 4}, {1, 0, 0, 1, 0, 0, 0, 0}), 2, {}); },
+        "attention mismatched v shape rejected");
+    require_throws<std::invalid_argument>([&] { (void)numi::attention(q, k, v, 0, {}); },
+                                           "attention zero head_dim rejected");
+    // RoPE at position 0 is the identity on row 0.
+    numi::AttentionOptions with_rope;
+    with_rope.causal = false;
+    with_rope.rope = numi::RopeConfig{10000.0, numi::RopePairing::interleaved};
+    const auto roped = numi::attention(q, k, v, 2, with_rope);
+    require(near(roped.values()[0], out.values()[0]), "attention rope row 0 unchanged");
+    require(std::abs(roped.values()[2] - out.values()[2]) > 1.0e-3F, "attention rope rotates row 1");
+}
+void test_kv_cache() {
+    numi::KvCache cache(2, 3);
+    const numi::Tensor k_full({3, 2}, {1, 0, 0, 1, 2, 0});
+    const numi::Tensor v_full({3, 2}, {10, 0, 0, 20, 5, 5});
+    const numi::Tensor q_full({3, 2}, {1, 0, 0, 1, 1, 1});
+    const auto full = numi::attention(q_full, k_full, v_full, 2, {});
+    for (std::size_t pos = 0; pos < 3; ++pos) {
+        const numi::Tensor key_row({1, 2}, {k_full.values()[pos * 2], k_full.values()[pos * 2 + 1]});
+        const numi::Tensor value_row({1, 2}, {v_full.values()[pos * 2], v_full.values()[pos * 2 + 1]});
+        cache.append(0, key_row, value_row);
+        require(cache.length(0) == pos + 1, "kv cache length grows");
+        numi::AttentionOptions options;
+        options.query_position_offset = pos;
+        const numi::Tensor query_row({1, 2}, {q_full.values()[pos * 2], q_full.values()[pos * 2 + 1]});
+        const auto incremental = numi::attention(query_row, cache.keys(0), cache.values(0), 2, options);
+        require(near(incremental.values()[0], full.values()[pos * 2]), "cached attention matches full row");
+        require(near(incremental.values()[1], full.values()[pos * 2 + 1]), "cached attention second component");
+    }
+    require(cache.keys(0).shape() == std::vector<std::size_t>({3, 2}), "kv cache assembled shape");
+    require_throws<std::invalid_argument>([&] { cache.append(0, numi::Tensor({1, 2}, {0, 0}), numi::Tensor({1, 2}, {0, 0})); },
+                                           "kv cache capacity enforced");
+    require_throws<std::invalid_argument>([&] { cache.append(2, numi::Tensor({1, 2}, {0, 0}), numi::Tensor({1, 2}, {0, 0})); },
+                                           "kv cache layer out of range rejected");
+    require_throws<std::invalid_argument>([] { numi::KvCache bad(0, 4); (void)bad; }, "kv cache zero layers rejected");
+    require_throws<std::invalid_argument>([&] { (void)cache.keys(1); }, "empty kv cache layer rejected");
+    cache.reset();
+    require(cache.length(0) == 0, "kv cache reset clears length");
+}
+void test_config() {
+    tiny_config().validate();
+    require(tiny_config().head_dim() == 4, "config head_dim derived");
+    numi::ModelConfig heads = tiny_config();
+    heads.num_attention_heads = 3;
+    require_throws<std::invalid_argument>([&] { heads.validate(); }, "config hidden not divisible by heads rejected");
+    numi::ModelConfig kv = tiny_config();
+    kv.num_key_value_heads = 3;
+    require_throws<std::invalid_argument>([&] { kv.validate(); }, "config kv heads must divide query heads");
+    numi::ModelConfig odd = tiny_config();
+    odd.hidden_size = 6;
+    require_throws<std::invalid_argument>([&] { odd.validate(); }, "config odd head_dim rejected");
+    numi::ModelConfig zero = tiny_config();
+    zero.vocab_size = 0;
+    require_throws<std::invalid_argument>([&] { zero.validate(); }, "config zero dimension rejected");
+    numi::ModelConfig bad_epsilon = tiny_config();
+    bad_epsilon.rms_epsilon = 0.0F;
+    require_throws<std::invalid_argument>([&] { bad_epsilon.validate(); }, "config zero epsilon rejected");
+    numi::ModelConfig bad_theta = tiny_config();
+    bad_theta.rope_theta = -1.0;
+    require_throws<std::invalid_argument>([&] { bad_theta.validate(); }, "config negative theta rejected");
+}
+void test_transformer_and_sampling() {
+    const numi::Transformer model = tiny_transformer(true);
+    const auto logits = model.forward({1, 2, 3});
+    require(logits.shape() == std::vector<std::size_t>({3, 11}), "transformer logits shape");
+    for (const float value : logits.values()) require(std::isfinite(value), "transformer logits finite");
+    require(model.forward({1, 2, 3}).values() == logits.values(), "transformer forward is deterministic");
+    require_throws<std::out_of_range>([&] { (void)model.forward({11}); }, "transformer token beyond vocab rejected");
+    require_throws<std::invalid_argument>([&] { (void)model.forward({}); }, "transformer empty prompt rejected");
+    const numi::Transformer untied = tiny_transformer(false);
+    require(untied.forward({4}).shape() == std::vector<std::size_t>({1, 11}), "untied transformer logits shape");
+    // Block-level shape validation.
+    {
+        numi::DecoderWeights bad = tiny_layer_weights(tiny_config(), 7);
+        bad.wq = filled({4, 4}, 0.0F);
+        require_throws<std::invalid_argument>(
+            [&] { numi::DecoderBlock block(tiny_config(), std::move(bad)); (void)block; },
+            "decoder block bad weight shape rejected");
+    }
+    // Sampling.
+    const numi::Tensor sample_logits({1, 4}, {0.1F, 2.0F, 2.0F, -1.0F});
+    require(numi::greedy_token(sample_logits) == 1, "greedy takes first maximum");
+    numi::SamplingOptions options;
+    options.seed = 42;
+    require(numi::sample_token(sample_logits, options) == numi::sample_token(sample_logits, options),
+            "sampling deterministic for a seed");
+    numi::SamplingOptions top1;
+    top1.top_k = 1;
+    top1.seed = 7;
+    require(numi::sample_token(sample_logits, top1) == 1, "top_k=1 is greedy");
+    numi::SamplingOptions cold;
+    cold.temperature = 0.01F;
+    cold.seed = 9;
+    require(numi::sample_token(sample_logits, cold) == 1, "low temperature collapses to argmax");
+    require_throws<std::invalid_argument>(
+        [&] { numi::SamplingOptions bad; bad.temperature = 0.0F; (void)numi::sample_token(sample_logits, bad); },
+        "zero temperature rejected");
+    require_throws<std::invalid_argument>(
+        [&] { numi::SamplingOptions bad; bad.top_k = 99; (void)numi::sample_token(sample_logits, bad); },
+        "top_k beyond vocab rejected");
+    require_throws<std::invalid_argument>(
+        [&] { numi::SamplingOptions bad; bad.top_p = 1.5F; (void)numi::sample_token(sample_logits, bad); },
+        "top_p above 1 rejected");
+    // Generation with synthetic (untrained) weights: shape/determinism properties only.
+    const auto generated = numi::greedy_generate(model, {1}, 3, std::nullopt);
+    require(generated.size() == 3, "generation produces requested count");
+    for (const std::size_t id : generated) require(id < 11, "generated ids within vocab");
+    require(numi::greedy_generate(model, {1}, 3, std::nullopt) == generated, "generation deterministic");
+    const auto stopped = numi::greedy_generate(model, {1}, 10, generated[0]);
+    require(stopped.size() == 1 && stopped[0] == generated[0], "generation stops at eos");
+}
+void test_validation() {
+    using numi::Tensor;
+    require_throws<std::invalid_argument>([] { Tensor({}, {}); }, "empty shape rejected");
+    require_throws<std::invalid_argument>([] { Tensor({2, 0}, {}); }, "zero dimension rejected");
+    require_throws<std::invalid_argument>([] { Tensor({2, 2}, {1, 2, 3}); }, "size mismatch rejected");
+    require_throws<std::invalid_argument>(
+        [] { Tensor({1, 1}, {std::numeric_limits<float>::quiet_NaN()}); }, "NaN value rejected");
+    require_throws<std::invalid_argument>(
+        [] { Tensor({1, 1}, {std::numeric_limits<float>::infinity()}); }, "Inf value rejected");
+    require_throws<std::overflow_error>(
+        [] { (void)Tensor::zeros({std::numeric_limits<std::size_t>::max()}); }, "huge zeros rejected before allocation");
+    require_throws<std::overflow_error>(
+        [] { (void)Tensor::zeros({std::numeric_limits<std::size_t>::max(), 2}); }, "overflowing shape rejected");
+    const Tensor a({2, 3}, {1, 2, 3, 4, 5, 6});
+    require_throws<std::out_of_range>([&] { (void)a.at(2, 0); }, "at row out of range");
+    require_throws<std::out_of_range>([&] { (void)a.at(0, 3); }, "at column out of range");
+    require_throws<std::invalid_argument>([&] { (void)a.matmul(Tensor({2, 2}, {1, 2, 3, 4})); },
+                                           "incompatible matmul rejected");
+    require_throws<std::invalid_argument>([&] { (void)a.add(Tensor({3, 2}, {1, 2, 3, 4, 5, 6})); },
+                                           "mismatched add shapes rejected");
+    require_throws<std::invalid_argument>([&] { (void)a.rms_norm(0.0F); }, "zero epsilon rejected");
+    require_throws<std::invalid_argument>([&] { (void)a.rms_norm(-1.0F); }, "negative epsilon rejected");
+    require_throws<std::invalid_argument>(
+        [&] { (void)a.rms_norm(std::numeric_limits<float>::quiet_NaN()); }, "NaN epsilon rejected");
+    require_throws<std::invalid_argument>([] { (void)Tensor::random_normal({1, 1}, 0.0F, 1); },
+                                           "zero stddev rejected");
+    require_throws<std::invalid_argument>(
+        [] { (void)Tensor::random_normal({1, 1}, std::numeric_limits<float>::infinity(), 1); },
+        "infinite stddev rejected");
+    const auto zeros = Tensor::zeros({2, 3});
+    require(zeros.size() == 6, "zeros size");
+    for (const float value : zeros.values()) require(value == 0.0F, "zeros are zero");
+    // 1x1 matmul identity edge case.
+    const Tensor one({1, 1}, {7.0F});
+    require(near(one.matmul(one).values()[0], 49.0), "1x1 matmul value");
+    // Moved-from Tensor: computations reject it, assignment restores it.
+    Tensor moved_from({1, 2}, {1.0F, 2.0F});
+    Tensor moved_to = std::move(moved_from);
+    require(moved_to.size() == 2, "move transfers storage");
+    require_throws<std::invalid_argument>([&] { (void)moved_from.rms_norm(); }, "rms_norm rejects moved-from");
+    require_throws<std::invalid_argument>([&] { (void)moved_from.matmul(moved_to); }, "matmul rejects moved-from");
+    require_throws<std::out_of_range>([&] { (void)moved_from.at(0, 0); }, "at rejects moved-from");
+    moved_from = Tensor({1, 1}, {3.0F});
+    require(near(moved_from.values()[0], 3.0), "assignment restores moved-from tensor");
 }
 }
 int main() {
-    try { test_seeded_initialization(); test_matmul(); test_rms_norm(); }
+    try {
+        test_seeded_initialization(); test_matmul(); test_rms_norm(); test_add();
+        test_transpose_multiply_silu(); test_softmax(); test_validation();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
     std::cout << "Numi-BOLT core tests passed\n";
     return EXIT_SUCCESS;
