@@ -25,3 +25,11 @@ add_test(NAME numi_core_tests COMMAND numi_core_tests)
 add_executable(numi_weight_loader_tests tests/weight_loader_tests.cpp)
 target_link_libraries(numi_weight_loader_tests PRIVATE numi_core)
 add_test(NAME numi_weight_loader_tests COMMAND numi_weight_loader_tests)
+
+add_library(numi_tokenizer tokenizer/tokenizer.cpp)
+target_include_directories(numi_tokenizer PUBLIC tokenizer)
+target_compile_features(numi_tokenizer PUBLIC cxx_std_20)
+
+add_executable(numi_tokenizer_tests tests/tokenizer_tests.cpp)
+target_link_libraries(numi_tokenizer_tests PRIVATE numi_tokenizer)
+add_test(NAME numi_tokenizer_tests COMMAND numi_tokenizer_tests)

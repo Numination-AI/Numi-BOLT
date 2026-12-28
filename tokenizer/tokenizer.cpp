@@ -53,7 +53,7 @@ std::string Tokenizer::decode(const std::vector<std::size_t>& ids) const {
     std::string result;
     for (const auto id : ids) {
         if (!result.empty()) result += ' ';
-        result += id < vocabulary_.size() ? vocabulary_[id] : "<unk>";
+        result += id < vocabulary_.size() ? vocabulary_[id] : "unknown_token";
     }
     return result;
 }

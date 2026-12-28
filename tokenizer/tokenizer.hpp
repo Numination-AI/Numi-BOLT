@@ -10,7 +10,7 @@ namespace numi {
 class Tokenizer {
 public:
     explicit Tokenizer(std::vector<std::string> vocabulary,
-                       std::string unknown_token = "<unk>");
+                       std::string unknown_token = "unknown_token");
 
     std::vector<std::size_t> encode(const std::string& text) const;
     std::string decode(const std::vector<std::size_t>& ids) const;
