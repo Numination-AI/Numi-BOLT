@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -26,10 +27,20 @@ std::size_t sample_token(const Tensor& logits, const SamplingOptions& options) {
         throw std::invalid_argument("top_p must be in (0, 1]");
     if (options.top_k > count) throw std::invalid_argument("top_k exceeds the vocabulary size");
 
-    std::vector<float> probabilities = logits.scale(1.0F / options.temperature).values();
-    // Softmax over the flattened logits without materializing a new tensor shape.
-    const Tensor flat = Tensor({1, count}, std::move(probabilities)).softmax();
-    probabilities = flat.values();
+    // Temperature scaling and softmax in double: a float scale would
+    // overflow for very small temperatures.
+    std::vector<double> probabilities(count);
+    double maximum = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < count; ++i) {
+        probabilities[i] = static_cast<double>(logits.values()[i]) / static_cast<double>(options.temperature);
+        maximum = std::max(maximum, probabilities[i]);
+    }
+    double total = 0.0;
+    for (double& scaled : probabilities) {
+        scaled = std::exp(scaled - maximum);
+        total += scaled;
+    }
+    for (double& probability : probabilities) probability /= total;
 
     if (options.top_k > 0 || options.top_p < 1.0F) {
         std::vector<std::size_t> order(count);
@@ -40,41 +51,50 @@ std::size_t sample_token(const Tensor& logits, const SamplingOptions& options) {
         double cumulative = 0.0;
         for (std::size_t rank = 0; rank < order.size(); ++rank) {
             if (options.top_k > 0 && rank >= options.top_k) break;
-            if (options.top_k == 0 && rank > 0 && cumulative >= options.top_p) break;
+            if (options.top_p < 1.0F && rank > 0 && cumulative >= options.top_p) break;
             keep[order[rank]] = true;
             cumulative += probabilities[order[rank]];
         }
         double sum = 0.0;
         for (std::size_t i = 0; i < count; ++i) {
-            if (!keep[i]) probabilities[i] = 0.0F;
+            if (!keep[i]) probabilities[i] = 0.0;
             sum += probabilities[i];
         }
-        for (float& probability : probabilities) probability = static_cast<float>(probability / sum);
+        for (double& probability : probabilities) probability /= sum;
     }
 
     std::mt19937_64 generator(options.seed);
     const double draw = std::generate_canonical<double, 53>(generator);
     double cumulative = 0.0;
+    std::size_t last_positive = 0;
     for (std::size_t i = 0; i < count; ++i) {
+        if (probabilities[i] > 0.0) last_positive = i;
         cumulative += probabilities[i];
         if (draw < cumulative) return i;
     }
-    return count - 1;
+    return last_positive;
 }
 
 std::vector<std::size_t> greedy_generate(const Transformer& model, std::vector<std::size_t> prompt,
                                          std::size_t max_new_tokens, std::optional<std::size_t> eos_token_id) {
+    if (prompt.empty()) throw std::invalid_argument("prompt cannot be empty");
+    const ModelConfig& config = model.config();
+    KvCache cache(config.num_layers, config.max_sequence_length);
+    Tensor logits = model.prefill(prompt, cache);
+    const std::size_t vocab = config.vocab_size;
+
     std::vector<std::size_t> generated;
+    std::size_t length = prompt.size();
     for (std::size_t step = 0; step < max_new_tokens; ++step) {
-        const Tensor logits = model.forward(prompt);
-        const std::size_t vocab = model.config().vocab_size;
-        const std::size_t last_row = (prompt.size() - 1) * vocab;
+        const std::size_t last_row = (logits.shape()[0] - 1) * vocab;
         std::vector<float> last_logits(logits.values().begin() + static_cast<std::ptrdiff_t>(last_row),
                                        logits.values().begin() + static_cast<std::ptrdiff_t>(last_row + vocab));
         const std::size_t next = greedy_token(Tensor({1, vocab}, std::move(last_logits)));
         generated.push_back(next);
-        prompt.push_back(next);
         if (eos_token_id.has_value() && next == *eos_token_id) break;
+        if (generated.size() >= max_new_tokens || length >= config.max_sequence_length) break;
+        logits = model.decode_token(next, length, cache);
+        ++length;
     }
     return generated;
 }

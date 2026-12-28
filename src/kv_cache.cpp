@@ -7,9 +7,11 @@
 namespace numi {
 
 KvCache::KvCache(std::size_t num_layers, std::size_t max_sequence_length)
-    : num_layers_(num_layers), max_sequence_length_(max_sequence_length), layers_(num_layers) {
+    : num_layers_(num_layers), max_sequence_length_(max_sequence_length) {
     if (num_layers == 0) throw std::invalid_argument("KV cache requires at least one layer");
     if (max_sequence_length == 0) throw std::invalid_argument("KV cache capacity must be non-zero");
+    if (num_layers > layers_.max_size()) throw std::invalid_argument("KV cache layer count overflow");
+    layers_.resize(num_layers);
 }
 
 void KvCache::check_layer(std::size_t layer) const {

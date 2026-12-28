@@ -49,9 +49,14 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, std::size_t 
         throw std::invalid_argument("query head count must be a multiple of the key/value head count");
     const std::size_t group = q_heads / kv_heads;
     const std::size_t kv_rows = k.shape()[0];
+    if (options.query_position_offset > std::numeric_limits<std::size_t>::max() - q_rows ||
+        options.key_position_offset > std::numeric_limits<std::size_t>::max() - kv_rows)
+        throw std::invalid_argument("attention position offset overflow");
 
-    Tensor q_rotated = q;
-    Tensor k_rotated = k;
+    std::optional<Tensor> q_rotated_storage;
+    std::optional<Tensor> k_rotated_storage;
+    const Tensor* q_rotated = &q;
+    const Tensor* k_rotated = &k;
     if (options.rope.has_value()) {
         const RopeConfig& rope = *options.rope;
         std::vector<float> q_values = q.values();
@@ -60,14 +65,16 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, std::size_t 
                                               options.query_position_offset, rope.theta, rope.pairing);
             write_head(rotated, head, head_dim, q_values, q_width);
         }
-        q_rotated = Tensor(q.shape(), std::move(q_values));
+        q_rotated_storage = Tensor(q.shape(), std::move(q_values));
+        q_rotated = &*q_rotated_storage;
         std::vector<float> k_values = k.values();
         for (std::size_t head = 0; head < kv_heads; ++head) {
             const Tensor rotated = apply_rope(slice_head(k, head, head_dim), kv_rows,
                                               options.key_position_offset, rope.theta, rope.pairing);
             write_head(rotated, head, head_dim, k_values, kv_width);
         }
-        k_rotated = Tensor(k.shape(), std::move(k_values));
+        k_rotated_storage = Tensor(k.shape(), std::move(k_values));
+        k_rotated = &*k_rotated_storage;
     }
 
     const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
@@ -87,8 +94,8 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, std::size_t 
                 }
                 double dot = 0.0;
                 for (std::size_t col = 0; col < head_dim; ++col)
-                    dot += static_cast<double>(q_rotated.values()[q_row * q_width + head * head_dim + col]) *
-                           static_cast<double>(k_rotated.values()[kv_row * kv_width + kv_head * head_dim + col]);
+                    dot += static_cast<double>(q_rotated->values()[q_row * q_width + head * head_dim + col]) *
+                           static_cast<double>(k_rotated->values()[kv_row * kv_width + kv_head * head_dim + col]);
                 scores[kv_row] = dot * scale;
                 maximum = std::max(maximum, scores[kv_row]);
             }

@@ -1,6 +1,7 @@
 #include "numi/rope.hpp"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +20,8 @@ Tensor apply_rope(const Tensor& x, std::size_t sequence_length, std::size_t star
     const std::size_t rows = x.size() / head_dim;
     if (rows % sequence_length != 0)
         throw std::invalid_argument("RoPE row count must be a multiple of the sequence length");
+    if (start_position > std::numeric_limits<std::size_t>::max() - sequence_length)
+        throw std::invalid_argument("RoPE start position overflow");
 
     const std::size_t half = head_dim / 2;
     std::vector<double> frequencies(half);

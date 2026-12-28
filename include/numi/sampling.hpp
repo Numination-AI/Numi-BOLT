@@ -22,15 +22,18 @@ struct SamplingOptions {
 };
 
 // Samples one token from logits with temperature scaling and optional
-// top-k / nucleus (top-p) truncation. Deterministic for a given seed.
+// top-k / nucleus (top-p) truncation; when both are set, both apply.
+// Deterministic for a given seed.
 // Throws std::invalid_argument on empty logits, a non-finite or
 // non-positive temperature, top_p outside (0, 1], or top_k beyond the
 // vocabulary size.
 [[nodiscard]] std::size_t sample_token(const Tensor& logits, const SamplingOptions& options);
 
-// Greedy autoregressive generation: repeatedly runs the full forward pass
-// (no KV cache reuse here) and appends the argmax token, stopping early
-// when eos_token_id is produced. Returns only the generated ids.
+// Greedy autoregressive generation with KV-cache reuse: the prompt is
+// prefilled once, then each generated token is decoded incrementally.
+// Stops early when eos_token_id is produced, and stops (returning the
+// tokens generated so far) when the context is full. Returns only the
+// generated ids. Throws std::invalid_argument on an empty prompt.
 [[nodiscard]] std::vector<std::size_t> greedy_generate(const Transformer& model,
                                                        std::vector<std::size_t> prompt,
                                                        std::size_t max_new_tokens,

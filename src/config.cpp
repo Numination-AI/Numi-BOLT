@@ -1,6 +1,7 @@
 #include "numi/config.hpp"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace numi {
@@ -19,6 +20,11 @@ void ModelConfig::validate() const {
         throw std::invalid_argument("RoPE theta must be finite and positive");
     if (head_dim() < 2 || head_dim() % 2 != 0)
         throw std::invalid_argument("head dimension must be even and at least 2");
+    const std::size_t max = std::numeric_limits<std::size_t>::max();
+    const auto overflows = [max](std::size_t a, std::size_t b) { return a > max / b; };
+    if (overflows(num_key_value_heads, head_dim()) || overflows(vocab_size, hidden_size) ||
+        overflows(max_sequence_length, hidden_size))
+        throw std::invalid_argument("model dimension product overflow");
 }
 
 } // namespace numi

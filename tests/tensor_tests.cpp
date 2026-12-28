@@ -1,6 +1,7 @@
 #include "numi/attention.hpp"
 #include "numi/config.hpp"
 #include "numi/kv_cache.hpp"
+#include "numi/reasoning.hpp"
 #include "numi/rope.hpp"
 #include "numi/sampling.hpp"
 #include "numi/tensor.hpp"
@@ -220,6 +221,15 @@ void test_rope() {
                                            "rope zero sequence length rejected");
     require_throws<std::invalid_argument>([&] { (void)numi::apply_rope(x, 3, 0, 10000.0, RopePairing::interleaved); },
                                            "rope indivisible rows rejected");
+    // Split-half second pair rotates at theta^(-1/2) = 0.1 for theta=100, head_dim=4.
+    const auto split_second = numi::apply_rope(numi::Tensor({1, 4}, {0, 1, 0, 0}), 1, 1, 100.0, RopePairing::split_half);
+    require(near(split_second.values()[1], std::cos(0.1)), "rope split-half second pair cosine");
+    require(near(split_second.values()[3], std::sin(0.1)), "rope split-half second pair sine");
+    require_throws<std::invalid_argument>(
+        [&] {
+            (void)numi::apply_rope(x, 2, std::numeric_limits<std::size_t>::max(), 10000.0, RopePairing::interleaved);
+        },
+        "rope start position overflow rejected");
 }
 void test_attention() {
     const numi::Tensor q({2, 2}, {1, 0, 0, 1});
@@ -268,6 +278,10 @@ void test_attention() {
     require(near(roped.values()[0], plain_causal.values()[0]), "attention rope row 0 unchanged");
     require(near(roped.values()[1], plain_causal.values()[1]), "attention rope row 0 second component");
     require(std::abs(roped.values()[2] - plain_causal.values()[2]) > 1.0e-3F, "attention rope rotates row 1");
+    numi::AttentionOptions overflowing;
+    overflowing.query_position_offset = std::numeric_limits<std::size_t>::max();
+    require_throws<std::invalid_argument>([&] { (void)numi::attention(q, k, v, 2, overflowing); },
+                                           "attention position offset overflow rejected");
 }
 void test_kv_cache() {
     numi::KvCache cache(2, 3);
@@ -293,6 +307,16 @@ void test_kv_cache() {
     require_throws<std::invalid_argument>([&] { cache.append(2, numi::Tensor({1, 2}, {0, 0}), numi::Tensor({1, 2}, {0, 0})); },
                                            "kv cache layer out of range rejected");
     require_throws<std::invalid_argument>([] { numi::KvCache bad(0, 4); (void)bad; }, "kv cache zero layers rejected");
+    require_throws<std::invalid_argument>(
+        [] { numi::KvCache bad(std::numeric_limits<std::size_t>::max(), 4); (void)bad; },
+        "kv cache huge layer count rejected as invalid_argument");
+    require_throws<std::invalid_argument>(
+        [] {
+            numi::KvCache small_cache(1, 4);
+            small_cache.append(0, numi::Tensor({1, 2}, {0, 0}), numi::Tensor({1, 2}, {0, 0}));
+            small_cache.append(0, numi::Tensor({1, 3}, {0, 0, 0}), numi::Tensor({1, 3}, {0, 0, 0}));
+        },
+        "kv cache width change rejected");
     require_throws<std::invalid_argument>([&] { (void)cache.keys(1); }, "empty kv cache layer rejected");
     cache.reset();
     require(cache.length(0) == 0, "kv cache reset clears length");
@@ -318,6 +342,12 @@ void test_config() {
     numi::ModelConfig bad_theta = tiny_config();
     bad_theta.rope_theta = -1.0;
     require_throws<std::invalid_argument>([&] { bad_theta.validate(); }, "config negative theta rejected");
+    numi::ModelConfig overflowing = tiny_config();
+    overflowing.vocab_size = std::numeric_limits<std::size_t>::max();
+    overflowing.hidden_size = 2;
+    overflowing.num_attention_heads = 1;
+    overflowing.num_key_value_heads = 1;
+    require_throws<std::invalid_argument>([&] { overflowing.validate(); }, "config dimension product overflow rejected");
 }
 void test_transformer_and_sampling() {
     const numi::Transformer model = tiny_transformer(true);
@@ -337,6 +367,19 @@ void test_transformer_and_sampling() {
             [&] { numi::DecoderBlock block(tiny_config(), std::move(bad)); (void)block; },
             "decoder block bad weight shape rejected");
     }
+    // A malformed lm_head is rejected even when embeddings are tied.
+    {
+        numi::ModelConfig tied = tiny_config();
+        numi::TransformerWeights weights{
+            numi::Tensor::random_normal({tied.vocab_size, tied.hidden_size}, 0.1F, 1),
+            {tiny_layer_weights(tied, 2), tiny_layer_weights(tied, 3)},
+            filled({tied.hidden_size}, 1.0F),
+            filled({2, 2}, 0.0F),
+        };
+        require_throws<std::invalid_argument>(
+            [&] { numi::Transformer bad(tied, std::move(weights)); (void)bad; },
+            "tied transformer with malformed lm_head rejected");
+    }
     // Sampling.
     const numi::Tensor sample_logits({1, 4}, {0.1F, 2.0F, 2.0F, -1.0F});
     require(numi::greedy_token(sample_logits) == 1, "greedy takes first maximum");
@@ -353,6 +396,20 @@ void test_transformer_and_sampling() {
     cold.seed = 9;
     const numi::Tensor peaked({1, 4}, {0.1F, 2.0F, -1.0F, -2.0F});
     require(numi::sample_token(peaked, cold) == 1, "low temperature collapses to argmax");
+    // Regression: extreme temperatures must not overflow the scaling.
+    numi::SamplingOptions freezing;
+    freezing.temperature = 1.0e-30F;
+    freezing.seed = 3;
+    require(numi::sample_token(peaked, freezing) == 1, "extreme low temperature samples argmax");
+    // Nucleus truncation: top_p below the top probability keeps only the argmax.
+    for (std::uint64_t seed = 0; seed < 5; ++seed) {
+        numi::SamplingOptions nucleus;
+        nucleus.top_p = 0.1F;
+        nucleus.seed = seed;
+        require(numi::sample_token(peaked, nucleus) == 1, "top_p truncation keeps only argmax");
+    }
+    require_throws<std::invalid_argument>([&] { (void)numi::greedy_generate(model, {}, 0, std::nullopt); },
+                                           "generation rejects empty prompt");
     require_throws<std::invalid_argument>(
         [&] { numi::SamplingOptions bad; bad.temperature = 0.0F; (void)numi::sample_token(sample_logits, bad); },
         "zero temperature rejected");
@@ -369,6 +426,224 @@ void test_transformer_and_sampling() {
     require(numi::greedy_generate(model, {1}, 3, std::nullopt) == generated, "generation deterministic");
     const auto stopped = numi::greedy_generate(model, {1}, 10, generated[0]);
     require(stopped.size() == 1 && stopped[0] == generated[0], "generation stops at eos");
+}
+void test_incremental_decoding() {
+    const numi::Transformer model = tiny_transformer(true);
+    const auto& config = model.config();
+    const auto full = model.forward({1, 2, 3});
+
+    numi::KvCache cache(config.num_layers, config.max_sequence_length);
+    const auto prefilled = model.prefill({1, 2, 3}, cache);
+    require(prefilled.shape() == full.shape(), "prefill logits shape matches full forward");
+    for (std::size_t i = 0; i < full.values().size(); ++i)
+        require(near(prefilled.values()[i], full.values()[i], 1.0e-4), "prefill logits match full forward");
+    require(cache.length(0) == 3 && cache.length(1) == 3, "prefill fills every layer cache");
+
+    // Incremental steps must reproduce the full forward of the extended sequences.
+    const auto step1 = model.decode_token(4, 3, cache);
+    const auto full4 = model.forward({1, 2, 3, 4});
+    require(step1.shape() == std::vector<std::size_t>({1, 11}), "decode_token logits shape");
+    for (std::size_t i = 0; i < 11; ++i)
+        require(near(step1.values()[i], full4.values()[3 * 11 + i], 1.0e-4), "decode_token matches full forward");
+    const auto step2 = model.decode_token(5, 4, cache);
+    const auto full5 = model.forward({1, 2, 3, 4, 5});
+    for (std::size_t i = 0; i < 11; ++i)
+        require(near(step2.values()[i], full5.values()[4 * 11 + i], 1.0e-4), "second decode_token matches full forward");
+
+    // Position continuity is enforced and a rejected call does not append.
+    require_throws<std::invalid_argument>([&] { (void)model.decode_token(6, 9, cache); },
+                                           "decode_token wrong position rejected");
+    require(cache.length(0) == 5, "rejected decode_token did not append");
+    require_throws<std::out_of_range>([&] { (void)model.decode_token(11, 5, cache); },
+                                       "decode_token id beyond vocab rejected");
+    require_throws<std::invalid_argument>([&] { (void)model.prefill({1}, cache); },
+                                           "prefill into non-empty cache rejected");
+    require_throws<std::invalid_argument>(
+        [&] {
+            numi::KvCache wrong_layers(1, config.max_sequence_length);
+            (void)model.prefill({1}, wrong_layers);
+        },
+        "prefill with wrong cache layer count rejected");
+    require_throws<std::invalid_argument>(
+        [&] {
+            numi::KvCache fresh(config.num_layers, config.max_sequence_length);
+            (void)model.prefill({}, fresh);
+        },
+        "prefill empty prompt rejected");
+
+    // Reset restores prefill equivalence.
+    cache.reset();
+    require(cache.length(0) == 0 && cache.length(1) == 0, "cache reset clears every layer");
+    const auto reprefilled = model.prefill({1, 2, 3}, cache);
+    require(reprefilled.values() == prefilled.values(), "prefill after reset reproduces logits");
+
+    // Single-token prompt.
+    numi::KvCache single_cache(config.num_layers, config.max_sequence_length);
+    const auto single_prefill = model.prefill({7}, single_cache);
+    const auto single_full = model.forward({7});
+    for (std::size_t i = 0; i < single_full.values().size(); ++i)
+        require(near(single_prefill.values()[i], single_full.values()[i], 1.0e-4), "single-token prefill matches full");
+
+    // Cached generation must reproduce plain full-recompute greedy generation.
+    const auto generated = numi::greedy_generate(model, {1, 2}, 5, std::nullopt);
+    std::vector<std::size_t> reference_sequence{1, 2};
+    std::vector<std::size_t> reference;
+    for (int step = 0; step < 5; ++step) {
+        const auto logits = model.forward(reference_sequence);
+        const std::size_t offset = (reference_sequence.size() - 1) * config.vocab_size;
+        const numi::Tensor last_row({1, config.vocab_size},
+                                    std::vector<float>(logits.values().begin() + static_cast<std::ptrdiff_t>(offset),
+                                                       logits.values().begin() +
+                                                           static_cast<std::ptrdiff_t>(offset + config.vocab_size)));
+        const std::size_t next = numi::greedy_token(last_row);
+        reference.push_back(next);
+        reference_sequence.push_back(next);
+    }
+    require(generated == reference, "cached generation matches full-recompute generation");
+
+    // Context exhaustion: generation stops when the context is full.
+    numi::ModelConfig short_config = tiny_config();
+    short_config.max_sequence_length = 4;
+    numi::TransformerWeights short_weights{
+        numi::Tensor::random_normal({short_config.vocab_size, short_config.hidden_size}, 0.1F, 100),
+        {tiny_layer_weights(short_config, 200), tiny_layer_weights(short_config, 210)},
+        filled({short_config.hidden_size}, 1.0F),
+        std::nullopt,
+    };
+    const numi::Transformer short_model(short_config, std::move(short_weights));
+    const auto exhausted = numi::greedy_generate(short_model, {1, 2}, 10, std::nullopt);
+    require(exhausted.size() == 3, "generation stops at context limit");
+}
+void test_reasoning_effort() {
+    using numi::ReasoningEffort;
+    const numi::Transformer model = tiny_transformer(true);
+
+    // All five presets validate and are ordered by planned passes.
+    for (const ReasoningEffort level :
+         {ReasoningEffort::none, ReasoningEffort::low, ReasoningEffort::medium, ReasoningEffort::high,
+          ReasoningEffort::max})
+        numi::reasoning_config_for(level).validate();
+    require(numi::reasoning_config_for(ReasoningEffort::none).max_passes == 1, "none preset is a single pass");
+    require(!numi::reasoning_config_for(ReasoningEffort::none).verification_passes, "none preset has no verification");
+    require(numi::reasoning_config_for(ReasoningEffort::low).max_passes <
+                numi::reasoning_config_for(ReasoningEffort::medium).max_passes &&
+            numi::reasoning_config_for(ReasoningEffort::medium).max_passes <
+                numi::reasoning_config_for(ReasoningEffort::high).max_passes &&
+            numi::reasoning_config_for(ReasoningEffort::high).max_passes <
+                numi::reasoning_config_for(ReasoningEffort::max).max_passes,
+            "effort presets increase pass budgets");
+
+    // Invalid configurations.
+    require_throws<std::invalid_argument>(
+        [] {
+            numi::ReasoningConfig bad = numi::reasoning_config_for(ReasoningEffort::none);
+            bad.max_passes = 3;
+            bad.validate();
+        },
+        "none with multiple passes rejected");
+    require_throws<std::invalid_argument>(
+        [] {
+            numi::ReasoningConfig bad = numi::reasoning_config_for(ReasoningEffort::low);
+            bad.max_passes = 1;
+            bad.validate();
+        },
+        "verification with one pass rejected");
+    require_throws<std::invalid_argument>(
+        [] {
+            numi::ReasoningConfig bad = numi::reasoning_config_for(ReasoningEffort::low);
+            bad.max_internal_tokens = 0;
+            bad.validate();
+        },
+        "zero internal budget rejected");
+    require_throws<std::invalid_argument>(
+        [] {
+            numi::ReasoningConfig bad = numi::reasoning_config_for(ReasoningEffort::low);
+            bad.max_passes = 0;
+            bad.validate();
+        },
+        "zero pass budget rejected");
+
+    // NONE: exactly the greedy answer, one pass, completed.
+    numi::ReasoningOptions none_options;
+    none_options.answer_length = 3;
+    const auto none_result =
+        numi::generate_with_effort(model, {1, 2}, numi::reasoning_config_for(ReasoningEffort::none), none_options);
+    require(none_result.token_ids == numi::greedy_generate(model, {1, 2}, 3, std::nullopt),
+            "effort none matches greedy generation");
+    require(none_result.report.passes_used == 1, "effort none uses one pass");
+    require(none_result.report.completed, "effort none completes");
+    require(none_result.report.internal_tokens_generated == none_result.token_ids.size(),
+            "effort none internal count equals answer");
+
+    // LOW: verification passes run within budget, deterministic per seed.
+    numi::ReasoningOptions low_options;
+    low_options.answer_length = 3;
+    low_options.seed = 11;
+    const numi::ReasoningConfig low = numi::reasoning_config_for(ReasoningEffort::low);
+    const auto low_result = numi::generate_with_effort(model, {1, 2}, low, low_options);
+    require(low_result.report.requested == ReasoningEffort::low, "report records requested effort");
+    require(low_result.report.passes_planned == 3, "low plans three passes");
+    require(low_result.report.passes_used == 3, "low runs all planned passes");
+    require(low_result.report.completed, "low completes within budget");
+    require(low_result.report.internal_tokens_generated == 9, "low counts tokens across passes");
+    require(numi::generate_with_effort(model, {1, 2}, low, low_options).token_ids == low_result.token_ids,
+            "effort generation deterministic per seed");
+    for (const std::size_t id : low_result.token_ids) require(id < 11, "effort tokens within vocab");
+
+    // Budget enforcement: a budget fitting one pass exhausts before pass two.
+    numi::ReasoningConfig tight = low;
+    tight.max_internal_tokens = 3;
+    const auto tight_result = numi::generate_with_effort(model, {1, 2}, tight, low_options);
+    require(tight_result.report.passes_used == 1, "tight budget allows one pass");
+    require(tight_result.report.budget_exhausted, "tight budget reports exhaustion");
+    require(!tight_result.report.completed, "exhausted effort is not completed");
+    require(tight_result.token_ids == none_result.token_ids, "budget fallback returns the greedy pass");
+
+    // Cancellation before starting: no passes, no tokens, not completed.
+    std::atomic<bool> cancelled{true};
+    numi::ReasoningOptions cancel_options;
+    cancel_options.answer_length = 3;
+    cancel_options.cancellation = &cancelled;
+    const auto cancelled_result =
+        numi::generate_with_effort(model, {1, 2}, numi::reasoning_config_for(ReasoningEffort::high), cancel_options);
+    require(cancelled_result.token_ids.empty(), "cancelled before start returns no tokens");
+    require(cancelled_result.report.passes_used == 0, "cancelled before start runs no passes");
+    require(cancelled_result.report.cancelled, "cancellation reported");
+    require(!cancelled_result.report.completed, "cancelled effort is not completed");
+
+    // EOS completes a pass under NONE.
+    numi::ReasoningOptions eos_options;
+    eos_options.answer_length = 8;
+    eos_options.eos_token_id = none_result.token_ids[0];
+    const auto eos_result =
+        numi::generate_with_effort(model, {1, 2}, numi::reasoning_config_for(ReasoningEffort::none), eos_options);
+    require(eos_result.token_ids.size() == 1 && eos_result.report.completed, "eos stops and completes effort none");
+
+    // Invalid requests.
+    require_throws<std::invalid_argument>(
+        [&] {
+            numi::ReasoningOptions bad;
+            bad.answer_length = 0;
+            (void)numi::generate_with_effort(model, {1, 2}, low, bad);
+        },
+        "zero answer length rejected");
+    require_throws<std::invalid_argument>(
+        [&] {
+            numi::ReasoningOptions bad;
+            bad.answer_length = 100000;
+            (void)numi::generate_with_effort(model, {1, 2}, tight, bad);
+        },
+        "answer length beyond internal budget rejected");
+    require_throws<std::invalid_argument>(
+        [&] {
+            numi::ReasoningOptions bad;
+            bad.answer_length = 3;
+            bad.sampling_temperature = 0.0F;
+            (void)numi::generate_with_effort(model, {1, 2}, low, bad);
+        },
+        "zero sampling temperature rejected");
+    require_throws<std::invalid_argument>(
+        [&] { (void)numi::generate_with_effort(model, {}, low, low_options); }, "empty prompt rejected");
 }
 void test_validation() {
     using numi::Tensor;
@@ -420,7 +695,8 @@ int main() {
     try {
         test_seeded_initialization(); test_matmul(); test_rms_norm(); test_add();
         test_transpose_multiply_silu(); test_softmax(); test_rope(); test_attention();
-        test_kv_cache(); test_config(); test_transformer_and_sampling(); test_validation();
+        test_kv_cache(); test_config(); test_transformer_and_sampling(); test_incremental_decoding();
+        test_reasoning_effort(); test_validation();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
     std::cout << "Numi-BOLT core tests passed\n";

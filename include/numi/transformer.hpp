@@ -1,6 +1,7 @@
 #pragma once
 
 #include "numi/config.hpp"
+#include "numi/kv_cache.hpp"
 #include "numi/tensor.hpp"
 
 #include <cstddef>
@@ -36,6 +37,14 @@ public:
     // configured maximum. Throws std::invalid_argument otherwise.
     [[nodiscard]] Tensor forward(const Tensor& x) const;
 
+    // One incremental step: x is a single token [1, hidden] at absolute
+    // `position`. The new key (after RoPE) and value are appended to
+    // cache[layer], and attention runs over the whole cached prefix.
+    // Throws std::invalid_argument on a bad input shape, a position at or
+    // beyond the configured maximum, or a cache layer mismatch.
+    [[nodiscard]] Tensor forward_token(const Tensor& x, KvCache& cache, std::size_t layer,
+                                       std::size_t position) const;
+
 private:
     ModelConfig config_;
     DecoderWeights weights_;
@@ -45,7 +54,7 @@ struct TransformerWeights {
     Tensor embedding; // [vocab, hidden]
     std::vector<DecoderWeights> layers;
     Tensor final_norm_weight;              // [hidden]
-    std::optional<Tensor> lm_head;         // [hidden, vocab]; required unless embeddings are tied
+    std::optional<Tensor> lm_head; // [hidden, vocab]; required unless tied, validated when present
 };
 
 // Decoder-only Transformer assembled from a validated ModelConfig and
@@ -60,6 +69,19 @@ public:
     // Throws std::invalid_argument on an empty/overlong prompt and
     // std::out_of_range on a token id beyond the vocabulary.
     [[nodiscard]] Tensor forward(const std::vector<std::size_t>& token_ids) const;
+
+    // Incremental decoding state: prefill() processes a prompt into an
+    // empty cache (one layer per block, capacity at least the prompt
+    // length) and returns logits for every prompt position;
+    // decode_token() then consumes one already-generated token at the next
+    // position and returns its [1, vocab] logits. Both throw
+    // std::invalid_argument on an empty/overlong prompt, a cache with the
+    // wrong layer count or non-empty state (prefill), or a position that
+    // does not continue the cached prefix (decode_token), and
+    // std::out_of_range on a token id beyond the vocabulary.
+    [[nodiscard]] Tensor prefill(const std::vector<std::size_t>& token_ids, KvCache& cache) const;
+    [[nodiscard]] Tensor decode_token(std::size_t token_id, std::size_t position, KvCache& cache) const;
+
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
 
 private:
@@ -68,6 +90,10 @@ private:
     std::vector<DecoderBlock> blocks_;
     Tensor final_norm_weight_;
     std::optional<Tensor> lm_head_;
+    std::optional<Tensor> embedding_transposed_; // precomputed when embeddings are tied
+    [[nodiscard]] Tensor embed_token(std::size_t token_id) const;
+    [[nodiscard]] Tensor logit_rows(const Tensor& hidden) const;
+    void check_cache(const KvCache& cache, std::size_t expected_length) const;
 };
 
 } // namespace numi

@@ -18,10 +18,11 @@ nothing here has run a trained model.
 | 8 | Transformer block | IMPLEMENTED | Pre-norm block in `src/transformer.cpp` (ARCHITECTURE.md order, SwiGLU) | shape validation, tiny forward |
 | 9 | Model assembly | IMPLEMENTED | `Transformer` (embeddings, blocks, final norm, tied or untied LM head) with internal [in, out] weight layout | deterministic synthetic forward, tied/untied |
 | 10 | Weight loading | BLOCKED | Only a format name exists (`numi_checkpoint_v1` in the dev profile); no producer/layout/naming contract | — |
-| 11 | KV cache | IMPLEMENTED | `KvCache` in `src/kv_cache.cpp` (per-layer rows, capacity, reset); NOT yet wired into `Transformer` generation, which recomputes the full sequence | cached-vs-full attention equivalence at every position |
-| 12 | Generation | IMPLEMENTED (partial) | Greedy generation + temperature/top-k/top-p sampling in `src/sampling.cpp`; no tokenizer, no KV-cache reuse in the loop; repetition penalty not implemented | determinism, EOS stop, truncation cases |
+| 11 | KV cache | INTEGRATED | `KvCache` in `src/kv_cache.cpp` (per-layer rows, capacity, reset), wired into `Transformer::prefill`/`decode_token` and `DecoderBlock::forward_token` (post-RoPE keys cached); cross-layer position continuity enforced | prefill/decode logits match full forward; cached-vs-full attention equivalence |
+| 12 | Generation | IMPLEMENTED (partial) | Greedy generation on prefill + incremental decode in `src/sampling.cpp`, stops at EOS or a full context; temperature/top-k/top-p sampling available; no tokenizer; repetition penalty not implemented | cached generation == full-recompute simulation, EOS stop, context-limit stop |
+| 12b | Reasoning effort | IMPLEMENTED (runtime budget only) | Five-level `ReasoningEffort` + validated budgets + controller in `src/reasoning.cpp`: pass 0 greedy, further passes sampled candidates with majority selection, internal-token/pass caps and atomic cancellation enforced, full report (requested/planned/used/exhausted/cancelled/completed). This controls compute spent; it is not a reasoning trace and no trained-model benefit is claimed | all levels, budget exhaustion fallback to greedy, pre-cancelled run, EOS completion |
 | 13 | Public API | NOT STARTED | Depends on Phase 10 (load from artifact) | — |
-| 14 | Performance | IMPLEMENTED (partial) | matmul ~4.6 GFLOP/s at 1024³; dev-profile synthetic forward (hidden 256, 6 layers, seq 16) ~82 ms, greedy 8 tokens ~631 ms with full recompute (Release, local, single run) | benchmarks not in the test suite |
+| 14 | Performance | IMPLEMENTED (partial) | matmul ~4.6 GFLOP/s at 1024³; dev-profile synthetic model (hidden 256, 6 layers, seq 16): full forward ~44–50 ms, greedy 8 tokens ~74–79 ms with KV cache vs ~631 ms with full recompute (Release, local; forward timing varies between runs) | benchmarks not in the test suite |
 | 15 | GPU | NOT STARTED | No hardware/toolchain requirement recorded | — |
 
 Next actions, in order:
@@ -29,7 +30,7 @@ Next actions, in order:
 1. Training owner publishes the artifact contract: checkpoint layout,
    tensor names/shapes/dtype, weight orientation, tokenizer vocabulary and
    IDs, RoPE pairing. Unblocks Phases 3 and 10, then 13.
-2. Wire `KvCache` into `Transformer` forward for incremental decoding
-   (the cache and its equivalence test already exist; generation currently
-   recomputes the full sequence).
+2. Prefill currently processes the prompt token-by-token through the
+   incremental path; a batched-matrix prefill would be faster. `KvCache`
+   already supports it (append per layer after a full-sequence pass).
 3. Decide Autograd ownership (Phase 2) before any training-side work.

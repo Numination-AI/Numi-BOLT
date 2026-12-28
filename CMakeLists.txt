@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(numi_core src/tensor.cpp src/rope.cpp src/attention.cpp src/kv_cache.cpp
-                      src/config.cpp src/transformer.cpp src/sampling.cpp)
+                      src/config.cpp src/transformer.cpp src/sampling.cpp src/reasoning.cpp
+                      src/weight_loader.cpp)
 target_include_directories(numi_core PUBLIC include)
 target_compile_features(numi_core PUBLIC cxx_std_20)
 
@@ -20,3 +21,7 @@ enable_testing()
 add_executable(numi_core_tests tests/tensor_tests.cpp)
 target_link_libraries(numi_core_tests PRIVATE numi_core)
 add_test(NAME numi_core_tests COMMAND numi_core_tests)
+
+add_executable(numi_weight_loader_tests tests/weight_loader_tests.cpp)
+target_link_libraries(numi_weight_loader_tests PRIVATE numi_core)
+add_test(NAME numi_weight_loader_tests COMMAND numi_weight_loader_tests)
