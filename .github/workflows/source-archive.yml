@@ -1,0 +1,45 @@
+name: Verified source archive
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create and verify source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git archive --format=tar --prefix=numi-bolt/ HEAD | gzip -n > dist/numi-bolt-source.tar.gz
+          tar -tzf dist/numi-bolt-source.tar.gz >/dev/null
+          cd dist
+          sha256sum numi-bolt-source.tar.gz > numi-bolt-source.tar.gz.sha256
+          sha256sum --check numi-bolt-source.tar.gz.sha256
+
+      - name: Upload archive with digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: numi-bolt-source-${{ github.sha }}
+          path: |
+            dist/numi-bolt-source.tar.gz
+            dist/numi-bolt-source.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish versioned release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/numi-bolt-source.tar.gz dist/numi-bolt-source.tar.gz.sha256 --generate-notes
