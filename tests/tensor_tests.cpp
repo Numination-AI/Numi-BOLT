@@ -195,8 +195,8 @@ void test_rope() {
     require(near(rotated.values()[0], 1.0), "rope position 0 first component");
     require(near(rotated.values()[1], 0.0), "rope position 0 second component");
     // head_dim=2: pair frequency is 1, so position 1 rotates by one radian.
-    require(near(rotated.values()[2], std::cos(1.0)), "rope position 1 cosine");
-    require(near(rotated.values()[3], std::sin(1.0)), "rope position 1 sine");
+    require(near(rotated.values()[2], -std::sin(1.0)), "rope position 1 first component");
+    require(near(rotated.values()[3], std::cos(1.0)), "rope position 1 second component");
     // start_position shifts every row.
     const auto shifted = numi::apply_rope(x, 2, 1, 10000.0, RopePairing::interleaved);
     require(near(shifted.values()[0], std::cos(1.0)), "rope start offset applies to first row");
@@ -260,13 +260,14 @@ void test_attention() {
         "attention mismatched v shape rejected");
     require_throws<std::invalid_argument>([&] { (void)numi::attention(q, k, v, 0, {}); },
                                            "attention zero head_dim rejected");
-    // RoPE at position 0 is the identity on row 0.
+    // RoPE at position 0 is the identity: causal row 0 matches the unroped result.
     numi::AttentionOptions with_rope;
-    with_rope.causal = false;
     with_rope.rope = numi::RopeConfig{10000.0, numi::RopePairing::interleaved};
     const auto roped = numi::attention(q, k, v, 2, with_rope);
-    require(near(roped.values()[0], out.values()[0]), "attention rope row 0 unchanged");
-    require(std::abs(roped.values()[2] - out.values()[2]) > 1.0e-3F, "attention rope rotates row 1");
+    const auto plain_causal = numi::attention(q, k, v, 2, {});
+    require(near(roped.values()[0], plain_causal.values()[0]), "attention rope row 0 unchanged");
+    require(near(roped.values()[1], plain_causal.values()[1]), "attention rope row 0 second component");
+    require(std::abs(roped.values()[2] - plain_causal.values()[2]) > 1.0e-3F, "attention rope rotates row 1");
 }
 void test_kv_cache() {
     numi::KvCache cache(2, 3);
@@ -350,7 +351,8 @@ void test_transformer_and_sampling() {
     numi::SamplingOptions cold;
     cold.temperature = 0.01F;
     cold.seed = 9;
-    require(numi::sample_token(sample_logits, cold) == 1, "low temperature collapses to argmax");
+    const numi::Tensor peaked({1, 4}, {0.1F, 2.0F, -1.0F, -2.0F});
+    require(numi::sample_token(peaked, cold) == 1, "low temperature collapses to argmax");
     require_throws<std::invalid_argument>(
         [&] { numi::SamplingOptions bad; bad.temperature = 0.0F; (void)numi::sample_token(sample_logits, bad); },
         "zero temperature rejected");
@@ -417,7 +419,8 @@ void test_validation() {
 int main() {
     try {
         test_seeded_initialization(); test_matmul(); test_rms_norm(); test_add();
-        test_transpose_multiply_silu(); test_softmax(); test_validation();
+        test_transpose_multiply_silu(); test_softmax(); test_rope(); test_attention();
+        test_kv_cache(); test_config(); test_transformer_and_sampling(); test_validation();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
     std::cout << "Numi-BOLT core tests passed\n";

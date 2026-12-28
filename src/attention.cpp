@@ -96,7 +96,7 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, std::size_t 
                 throw std::invalid_argument("attention query position precedes all keys");
             double sum = 0.0;
             for (std::size_t kv_row = 0; kv_row < kv_rows; ++kv_row) {
-                if (std::isfinite(scores[kv_row])) scores[kv_row] = std::exp(scores[kv_row] - maximum);
+                scores[kv_row] = std::isfinite(scores[kv_row]) ? std::exp(scores[kv_row] - maximum) : 0.0;
                 sum += scores[kv_row];
             }
             for (std::size_t col = 0; col < head_dim; ++col) {
