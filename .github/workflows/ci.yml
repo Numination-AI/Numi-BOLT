@@ -21,4 +21,4 @@ jobs:
       - name: Test C++
         run: ctest --test-dir build --output-on-failure
       - name: Check Python training syntax
-        run: python -m py_compile training/bolt.py training/train.py training/chat_format.py training/sft.py
+        run: python -m py_compile training/bolt.py training/train.py training/chat_format.py training/sft.py training/prepare_tokenizer_sample.py
