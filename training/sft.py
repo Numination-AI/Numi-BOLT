@@ -221,7 +221,10 @@ def main() -> None:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-8,
                                   weight_decay=args.weight_decay, fused=(device.type == "cuda"))
-    scaler = torch.cuda.amp.GradScaler(enabled=device.type == "cuda" and not torch.cuda.is_bf16_supported())
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and not torch.cuda.is_bf16_supported())
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(enabled=SCALER_ENABLED)
     start_step, best_val = 0, float("inf")
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
