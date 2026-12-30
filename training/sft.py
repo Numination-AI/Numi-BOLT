@@ -221,7 +221,7 @@ def main() -> None:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-8,
                                   weight_decay=args.weight_decay, fused=(device.type == "cuda"))
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and not torch.cuda.is_bf16_supported())
+    scaler = torch.cuda.amp.GradScaler(enabled=device.type == "cuda" and not torch.cuda.is_bf16_supported())
     start_step, best_val = 0, float("inf")
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -233,7 +233,6 @@ def main() -> None:
         start_step = int(state["step"])
         best_val = float(state.get("best_val_loss", best_val))
 
-    rng = random.Random(args.seed + rank)
     pad_id = tokenizer.special_ids.get("pad", 0)
     start_time = time.time()
     model.train()
@@ -249,6 +248,8 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
         running_loss = torch.zeros((), device=device)
         for micro in range(args.grad_accum):
+            batch_seed = args.seed + rank * 1_000_003 + step * args.grad_accum + micro
+            rng = random.Random(batch_seed)
             x, labels = get_batch(train_examples, args.batch_size, pad_id, device, rng)
             sync = model.no_sync() if isinstance(model, DDP) and micro < args.grad_accum - 1 else torch.enable_grad()
             with sync:
