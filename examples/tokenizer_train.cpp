@@ -1,72 +1,76 @@
-// Ejemplo 1: entrenamiento de un tokenizer Byte-Level BPE desde cero.
-//
-// Lee un corpus de texto (un documento por línea, o un archivo único),
-// entrena el tokenizer, guarda el artefacto numi_tokenizer.json e imprime
-// estadísticas. No utiliza vocabulos ni modelos de terceros.
-//
-// Compile con:
-//   g++ -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -I . -I tokenizer
-//   tokenizer/tokenizer.cpp examples/tokenizer_train.cpp -o tokenizer_train
-
+// Train the repository's native Byte-Level BPE tokenizer from a UTF-8 text file.
+// Usage: numi_tokenizer_train CORPUS.txt OUTPUT.json [vocab_size] [min_frequency]
 #include "tokenizer.hpp"
 
-#include <filesystem>
+#include <charconv>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
+namespace {
+
+std::size_t parse_size(const char* value, const char* name) {
+    std::size_t parsed = 0;
+    const std::string input(value);
+    const auto result = std::from_chars(input.data(), input.data() + input.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != input.data() + input.size() || parsed == 0)
+        throw std::invalid_argument(std::string(name) + " must be a positive integer");
+    return parsed;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
-    const std::string corpus_path =
-        (argc > 1) ? argv[1] : std::string("corpus.txt");
-    const std::string output_path =
-        (argc > 2) ? argv[2] : std::string("numi_tokenizer.json");
-
-    std::vector<std::string> corpus;
-    {
-        std::ifstream in(corpus_path);
-        if (!in) {
-            // Corpus de demostración si no se provee archivo.
-            corpus = {
-                "hola mundo",
-                "hola numi",
-                "mundo bolt",
-                "numi bolt es un motor",
-                "hola mundo bolt",
-            };
-        } else {
-            std::string line;
-            while (std::getline(in, line)) {
-                if (!line.empty()) corpus.push_back(line);
-            }
+    try {
+        if (argc < 3 || argc > 5) {
+            std::cerr << "Usage: " << argv[0]
+                      << " CORPUS.txt OUTPUT.json [vocab_size] [min_frequency]\n";
+            return 2;
         }
+
+        const std::string corpus_path = argv[1];
+        const std::string output_path = argv[2];
+        const std::size_t vocab_size = argc >= 4 ? parse_size(argv[3], "vocab_size") : 8192;
+        const std::size_t min_frequency = argc >= 5 ? parse_size(argv[4], "min_frequency") : 2;
+
+        std::ifstream input(corpus_path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open corpus: " + corpus_path);
+
+        std::vector<std::string> corpus;
+        std::string line;
+        while (std::getline(input, line)) {
+            if (!line.empty()) corpus.push_back(line);
+        }
+        if (corpus.empty()) throw std::runtime_error("corpus has no non-empty lines");
+
+        numi::TokenizerConfig config;
+        config.vocab_size = vocab_size;
+        config.min_frequency = min_frequency;
+        config.add_bos = false;
+        config.add_eos = false;
+        config.skip_special_tokens = false;
+
+        numi::Tokenizer tokenizer;
+        tokenizer.train(corpus, config);
+        tokenizer.validate();
+        tokenizer.save(output_path);
+
+        std::size_t reversible = 0;
+        for (const auto& document : corpus) {
+            if (tokenizer.decode(tokenizer.encode(document)) == document) ++reversible;
+        }
+        std::cout << "Tokenizer training complete\n"
+                  << "Documents: " << corpus.size() << '\n'
+                  << "Vocabulary: " << tokenizer.vocab_size() << '\n'
+                  << "BOS id: " << tokenizer.bos_id() << ", EOS id: " << tokenizer.eos_id() << '\n'
+                  << "Round trips: " << reversible << '/' << corpus.size() << '\n'
+                  << "Artifact: " << output_path << '\n';
+        return reversible == corpus.size() ? 0 : 1;
+    } catch (const std::exception& error) {
+        std::cerr << "numi_tokenizer_train: " << error.what() << '\n';
+        return 1;
     }
-
-    numi::TokenizerConfig config;
-    config.vocab_size = 512;
-    config.min_frequency = 2;
-    config.bos_token = "<|bos|>";
-    config.eos_token = "<|eos|>";
-    config.unk_token = "<|unk|>";
-
-    numi::Tokenizer tokenizer;
-    tokenizer.train(corpus, config);
-    tokenizer.validate();
-    tokenizer.save(output_path);
-
-    std::cout << "entrenamiento completado\n";
-    std::cout << "documentos: " << corpus.size() << '\n';
-    std::cout << "vocabulario: " << tokenizer.vocab_size() << '\n';
-    std::cout << "artefacto: " << output_path << '\n';
-    std::cout << "BOS id: " << tokenizer.bos_id()
-              << " EOS id: " << tokenizer.eos_id()
-              << " UNK id: " << tokenizer.unk_id() << '\n';
-
-    // Comprobacion de reversibilidad sobre el propio corpus.
-    std::size_t ok = 0;
-    for (const std::string& doc : corpus) {
-        if (tokenizer.decode(tokenizer.encode(doc)) == doc) ++ok;
-    }
-    std::cout << "reversibles: " << ok << "/" << corpus.size() << '\n';
-    return 0;
 }
