@@ -18,5 +18,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --parallel 2
-      - name: Test
+      - name: Test C++
         run: ctest --test-dir build --output-on-failure
+      - name: Check Python training syntax
+        run: python -m py_compile training/bolt.py training/train.py training/chat_format.py training/sft.py
