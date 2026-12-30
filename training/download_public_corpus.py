@@ -100,16 +100,20 @@ def download_pretraining(root: Path, args: argparse.Namespace) -> tuple[int, int
 
     sources = [
         (
-            "cosmopedia_es_en.jsonl",
+            "cosmopedia_en.jsonl",
             "HuggingFaceTB/smollm-corpus",
             "cosmopedia-v2",
             lambda row: row.get("text", ""),
+            0.50,
+            0.50,
         ),
         (
             "wikipedia_es.jsonl",
             "wikimedia/wikipedia",
             "20231101.es",
             lambda row: row.get("text", ""),
+            0.30,
+            0.30,
         ),
         (
             "codealpaca.jsonl",
@@ -120,17 +124,21 @@ def download_pretraining(root: Path, args: argparse.Namespace) -> tuple[int, int
                 + ("\n### Input\n" + row["input"].strip() if isinstance(row.get("input"), str) and row["input"].strip() else "")
                 + "\n### Answer\n" + row_value(row, "output", "response")
             ),
+            0.20,
+            0.20,
         ),
     ]
 
-    for filename, repo, config, formatter in sources:
+    # Reserve a share for every source so the first large dataset cannot
+    # consume the whole budget before Spanish and code data are added.
+    for filename, repo, config, formatter, char_share, doc_share in sources:
+        char_budget = max(1, int(args.max_pretrain_chars * char_share))
+        doc_budget = max(1, int(args.max_pretrain_docs * doc_share))
         docs, chars = write_pretrain_source(
-            out / filename, repo, config, formatter, remaining_chars, remaining_docs
+            out / filename, repo, config, formatter, char_budget, doc_budget
         )
         total_docs += docs
         total_chars += chars
-        remaining_chars -= chars
-        remaining_docs -= docs
 
     if total_docs < 2:
         raise RuntimeError(
