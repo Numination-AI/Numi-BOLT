@@ -165,13 +165,14 @@ def validate(model: torch.nn.Module, examples: list[dict[str, list[int]]], args:
     return float(mean.item())
 
 
-def save_checkpoint(path: Path, model: torch.nn.Module, optimizer: torch.optim.Optimizer, step: int, config: BoltConfig, best_val: float, args: argparse.Namespace) -> None:
+def save_checkpoint(path: Path, model: torch.nn.Module, optimizer: torch.optim.Optimizer, scaler: Any, step: int, config: BoltConfig, best_val: float, args: argparse.Namespace) -> None:
     raw = model.module if hasattr(model, "module") else model
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save({
         "step": step,
         "model": raw.state_dict(),
         "optimizer": optimizer.state_dict(),
+        "scaler_state": scaler.state_dict(),
         "config": config.__dict__,
         "best_val_loss": best_val,
         "args": vars(args),
@@ -233,6 +234,8 @@ def main() -> None:
         raw = model.module if hasattr(model, "module") else model
         raw.load_state_dict(state["model"], strict=True)
         optimizer.load_state_dict(state["optimizer"])
+        if "scaler_state" in state:
+            scaler.load_state_dict(state["scaler_state"])
         start_step = int(state["step"])
         best_val = float(state.get("best_val_loss", best_val))
 
@@ -283,7 +286,7 @@ def main() -> None:
                 if val_loss < best_val:
                     best_val = val_loss
                     export_cpp_checkpoint(raw, out / "best", args.tokenizer)
-                save_checkpoint(out / "last_sft.pt", model, optimizer, completed, config, best_val, args)
+                save_checkpoint(out / "last_sft.pt", model, optimizer, scaler, completed, config, best_val, args)
             if world > 1:
                 dist.barrier()
         elif completed % args.save_every == 0:
@@ -297,7 +300,7 @@ def main() -> None:
     if rank == 0:
         raw = model.module if hasattr(model, "module") else model
         export_cpp_checkpoint(raw, out / "final", args.tokenizer)
-        save_checkpoint(out / "last_sft.pt", model, optimizer, args.steps, config, best_val, args)
+        save_checkpoint(out / "last_sft.pt", model, optimizer, scaler, args.steps, config, best_val, args)
         print(f"SFT complete. Best validation loss: {best_val:.4f}")
         print(f"C++ checkpoint: {out / 'final' / 'model.safetensors'}")
     if world > 1:
