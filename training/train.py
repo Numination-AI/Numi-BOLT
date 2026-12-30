@@ -245,12 +245,13 @@ def evaluate(model: torch.nn.Module, val_path: Path, args: argparse.Namespace, d
     return float(mean_loss.item())
 
 
-def save_training_checkpoint(path: Path, model: torch.nn.Module, optimizer: torch.optim.Optimizer, step: int, args: argparse.Namespace, config: BoltConfig, best_val: float) -> None:
+def save_training_checkpoint(path: Path, model: torch.nn.Module, optimizer: torch.optim.Optimizer, scaler: Any, step: int, args: argparse.Namespace, config: BoltConfig, best_val: float) -> None:
     raw_model = model.module if hasattr(model, "module") else model
     payload = {
         "step": step,
         "model": raw_model.state_dict(),
         "optimizer": optimizer.state_dict(),
+        "scaler_state": scaler.state_dict(),
         "config": config.__dict__,
         "args": vars(args),
         "best_val_loss": best_val,
@@ -339,6 +340,8 @@ def main() -> None:
             raise ValueError("Resume checkpoint model config does not match current CLI arguments")
         raw_model.load_state_dict(checkpoint_data["model"], strict=True)
         optimizer.load_state_dict(checkpoint_data["optimizer"])
+        if "scaler_state" in checkpoint_data:
+            scaler.load_state_dict(checkpoint_data["scaler_state"])
         start_step = int(checkpoint_data["step"])
         best_val = float(checkpoint_data.get("best_val_loss", best_val))
         if "torch_rng_state" in checkpoint_data:
@@ -395,7 +398,7 @@ def main() -> None:
                 if val_loss < best_val:
                     best_val = val_loss
                     export_cpp_checkpoint(raw_model, output / "best", args.tokenizer)
-                save_training_checkpoint(output / "last.pt", model, optimizer, completed_step, args, config, best_val)
+                save_training_checkpoint(output / "last.pt", model, optimizer, scaler, completed_step, args, config, best_val)
             barrier(world_size)
         elif completed_step % args.save_every == 0:
             if is_main(rank):
@@ -405,7 +408,7 @@ def main() -> None:
 
     if is_main(rank):
         export_cpp_checkpoint(raw_model, output / "final", args.tokenizer)
-        save_training_checkpoint(output / "last.pt", model, optimizer, args.steps, args, config, best_val)
+        save_training_checkpoint(output / "last.pt", model, optimizer, scaler, args.steps, args, config, best_val)
         print(f"Training complete. Best validation loss: {best_val:.4f}")
         print(f"C++-compatible checkpoint: {output / 'final' / 'model.safetensors'}")
     barrier(world_size)
