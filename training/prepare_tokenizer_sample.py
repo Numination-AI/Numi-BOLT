@@ -54,12 +54,12 @@ def iter_documents(root: Path) -> Iterator[str]:
                     if text:
                         yield text
             else:
-                buffer = []
+                # Yield lines one at a time so a multi-gigabyte TXT file is
+                # never accumulated in memory during reservoir sampling.
                 for line in handle:
-                    if line.strip():
-                        buffer.append(line.rstrip("\r\n"))
-                if buffer:
-                    yield "\n".join(buffer)
+                    clean_line = line.strip()
+                    if clean_line:
+                        yield clean_line
 
 
 def parse_args() -> argparse.Namespace:
