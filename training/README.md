@@ -45,7 +45,7 @@ El artefacto debe llamarse numi_tokenizer.json. Ese archivo exacto se usa para p
 
 El argumento --data acepta un archivo o una carpeta. Se leen archivos .txt, .jsonl y .ndjson.
 
-En JSONL se aceptan registros con texto en cualquiera de estos campos: text, content, document o body. También se aceptan registros messages/conversations básicos. En TXT cada archivo se trata como un documento.
+En JSONL se aceptan registros con texto en cualquiera de estos campos: text, content, document o body. También se aceptan registros messages/conversations básicos. En TXT cada línea no vacía se trata como un documento.
 
 Ejemplo de JSONL:
 
@@ -129,7 +129,28 @@ Ejecuta SFT sobre el checkpoint propio de BOLT:
 
 Combina datos buenos de conversación, español, inglés, razonamiento verificable y programación. Revisa manualmente ejemplos, licencias, duplicados y contaminación de validación. Más ejemplos no significan automáticamente mejor entrenamiento.
 
-## 8. Cargar el modelo en el runtime C++
+
+## 9. Revisar respuestas antes de exportar
+
+Puedes inspeccionar el checkpoint SFT con el mismo modelo y tokenizador:
+
+    !python training/evaluate.py \
+      --checkpoint /kaggle/working/numi-bolt-sft/last_sft.pt \
+      --tokenizer /kaggle/working/bolt-artifacts/numi_tokenizer.json \
+      --mode chat --prompt "Explícame qué es una función en Python." \
+      --max-new-tokens 128 --device cuda
+
+Para revisar programación, cambia el modo:
+
+    !python training/evaluate.py \
+      --checkpoint /kaggle/working/numi-bolt-sft/last_sft.pt \
+      --tokenizer /kaggle/working/bolt-artifacts/numi_tokenizer.json \
+      --mode coder --prompt "Write a Python function that reverses a string." \
+      --max-new-tokens 128 --device cuda
+
+Sin --prompt, el evaluador abre un ciclo interactivo. Un checkpoint recién inicializado puede producir texto incoherente; la calidad debe medirse después de suficiente pretraining y SFT con datos verificados.
+
+## 10. Cargar el modelo en el runtime C++
 
 Compila el runtime:
 
