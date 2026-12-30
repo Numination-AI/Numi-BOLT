@@ -131,12 +131,12 @@ def load_documents(data_path: str, max_docs: int = 0) -> list[str]:
                     if text.strip():
                         documents.append(text)
             else:
-                chunks: list[str] = []
+                # Treat non-empty lines as documents. This lets a single
+                # large TXT file participate in the train/validation split.
                 for line in handle:
-                    if line.strip():
-                        chunks.append(line.rstrip("\n"))
-                if chunks:
-                    documents.append("\n".join(chunks))
+                    document = line.strip()
+                    if document:
+                        documents.append(document)
         if max_docs and len(documents) >= max_docs:
             return documents[:max_docs]
     documents = [doc.strip() for doc in documents if doc and doc.strip()]
@@ -324,7 +324,7 @@ def main() -> None:
         weight_decay=args.weight_decay, fused=(device.type == "cuda"),
     )
     use_fp16_scaler = device.type == "cuda" and not torch.cuda.is_bf16_supported()
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_fp16_scaler)
     start_step = 0
     best_val = float("inf")
     if args.resume:
@@ -348,7 +348,6 @@ def main() -> None:
         if is_main(rank):
             print(f"Resumed at step {start_step}")
 
-    train_rng = torch.Generator(device="cpu").manual_seed(args.seed + rank)
     model.train()
     start_time = time.time()
     for step in range(start_step, args.steps):
@@ -359,6 +358,8 @@ def main() -> None:
         running_loss = torch.zeros((), device=device)
 
         for micro_step in range(args.grad_accum):
+            batch_seed = args.seed + rank * 1_000_003 + step * args.grad_accum + micro_step
+            train_rng = torch.Generator(device="cpu").manual_seed(batch_seed)
             x, y = get_batch(train_path, args.seq_len, args.batch_size, device, train_rng)
             sync_context = model.no_sync() if isinstance(model, DDP) and micro_step < args.grad_accum - 1 else torch.enable_grad()
             with sync_context:
