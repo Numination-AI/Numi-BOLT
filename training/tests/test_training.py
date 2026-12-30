@@ -12,6 +12,7 @@ sys.path.insert(0, str(TRAINING_DIR))
 
 from bolt import BoltConfig, NumiBOLT, NumiTokenizer, export_cpp_checkpoint
 from sft import encode_examples
+from evaluate import generate_response
 
 
 def write_test_tokenizer(path: Path) -> None:
@@ -88,6 +89,25 @@ class TrainingTests(unittest.TestCase):
             self.assertNotIn("lm_head.weight", weights)
             self.assertEqual(json.loads((root / "export" / "manifest.json").read_text())["pretrained_weights"], False)
             self.assertEqual(json.loads((root / "export" / "config.json").read_text())["model_type"], "numi_bolt")
+
+
+    def test_random_checkpoint_can_generate_a_response(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tokenizer_path = Path(temp) / "numi_tokenizer.json"
+            write_test_tokenizer(tokenizer_path)
+            tokenizer = NumiTokenizer(tokenizer_path)
+            config = BoltConfig(
+                vocab_size=len(tokenizer.vocab), hidden_size=32, intermediate_size=64,
+                num_hidden_layers=2, num_attention_heads=4,
+                num_key_value_heads=2, max_position_embeddings=32,
+            )
+            model = NumiBOLT(config)
+            response = generate_response(
+                model, tokenizer, "Hola, ¿qué puedes hacer?", "chat",
+                max_new_tokens=4, temperature=0.8, top_k=8, top_p=0.9,
+                seed=9, device=torch.device("cpu"),
+            )
+            self.assertIsInstance(response, str)
 
     def test_sft_masks_prompt_and_trains_only_assistant_tokens(self):
         with tempfile.TemporaryDirectory() as temp:
