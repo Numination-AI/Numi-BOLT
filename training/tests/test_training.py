@@ -1,10 +1,14 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+
+TRAINING_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TRAINING_DIR))
 
 from bolt import BoltConfig, NumiBOLT, NumiTokenizer, export_cpp_checkpoint
 from sft import encode_examples
