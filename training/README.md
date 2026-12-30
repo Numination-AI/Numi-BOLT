@@ -8,9 +8,22 @@ Todos los pesos empiezan con inicialización aleatoria. No se descargan pesos, a
 
 Crea un notebook y activa el acelerador GPU x2. Adjunta un dataset de texto y código con licencia que permita entrenamiento. Los datos deben estar depurados, deduplicados y libres de datos privados y de evaluaciones reservadas.
 
-Clona el repositorio e instala dependencias:
+El repositorio de la organización es privado. Guarda un token fine-grained de GitHub con permiso **Contents: read** para este repositorio en Kaggle Secrets con el nombre NUMINATION_GITHUB_TOKEN. El token no debe escribirse en el notebook ni imprimirse.
 
-    !git clone https://github.com/Numination-AI/Numi-BOLT.git
+Clona el repositorio usando el secreto:
+
+    from kaggle_secrets import UserSecretsClient
+    import base64, os, subprocess
+    token = UserSecretsClient().get_secret("NUMINATION_GITHUB_TOKEN")
+    env = os.environ.copy()
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()
+    subprocess.run(["git", "clone", "https://github.com/Numination-AI/Numi-BOLT.git"], env=env, check=True)
+    del token, env
+
+Instala dependencias:
+
     %cd Numi-BOLT
     !pip install -r training/requirements.txt
 
