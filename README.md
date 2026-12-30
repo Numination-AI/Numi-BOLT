@@ -1,57 +1,69 @@
 # Numi-BOLT
 
-Numi-BOLT is Numination's original C++ multimodal foundation model. One language backbone is intended to power both Numination Chat and Coder, with a separately trained vision tower connected to that decoder.
+Numi-BOLT is Numination's original C++20 decoder-only language-model runtime. One shared language backbone is intended to power Numination Chat and Numi Coder. Its training pipeline uses PyTorch for GPU autograd and multi-GPU execution, then exports a checkpoint that the C++ runtime loads.
 
-## Identity
+All model weights are initialized from a reproducible random seed. The project does not load third-party pretrained weights, adapters, teacher checkpoints or tokenizer vocabularies.
 
-- **BOLT-fast:** efficient memory use, incremental decoding, and cache-aware execution.
-- **BOLT-capable:** general language modeling with code as a first-class training domain.
-- **BOLT-vision:** a vision encoder trained from random initialization and aligned to the shared language representation.
+## Model design
 
-These are engineering goals, not claims of measured speed or model quality.
+- Causal Transformer decoder with RMSNorm, interleaved RoPE, grouped-query attention and SwiGLU.
+- One model for Chat and Coder; product behavior is selected by system instructions and tools.
+- Native Byte-Level BPE tokenizer trained from the project's own corpus.
+- SafeTensors checkpoint loading, incremental decoding and KV cache in the C++ runtime.
 
-## Model policy
+These describe the implementation and engineering target. They do not claim benchmark quality or production readiness.
 
-- Initialize every trainable parameter from a reproducible random seed.
-- Do not load third-party pretrained weights, adapters, tokenizer vocabularies, or teacher checkpoints.
-- Study public C++ runtimes and research for engineering ideas, then implement BOLT independently.
-- Keep Chat and Coder on the same language-model backbone.
-- Train the visual encoder from random initialization and connect it to the shared language decoder.
-- Record dataset provenance, licenses, deduplication, training stages, validation metrics, and checkpoint hashes.
+## Training on Kaggle with two GPUs
 
-## Architecture
+The training pipeline and complete commands are documented in training/README.md.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target decoder, vision path, training requirements, and milestones.
+The required stages are:
 
-The development smoke-test profile is [configs/bolt-dev.json](configs/bolt-dev.json). It is intentionally small and is not a production model configuration.
+1. Train the native BOLT tokenizer on a representative, cleaned corpus sample.
+2. Pretrain from random initialization using causal next-token prediction.
+3. Supervised-fine-tune the same backbone on high-quality assistant examples for Chat and Coder.
+4. Evaluate held-out loss and task-specific prompts before selecting a checkpoint.
 
-## Current status
+The pipeline uses torchrun with two processes for two-GPU training, mixed precision, AdamW, gradient accumulation, validation, checkpoints and resume support. Do not expect a short two-GPU run to match models trained on trillions of tokens. Begin with the small experiment in the training guide, measure memory and throughput, then scale cautiously.
 
-The repository currently contains a C++20 tensor foundation: deterministic random initialization, tensor storage, rank-2 matrix multiplication, transpose, addition, multiplication, SiLU, RMSNorm, stable softmax, and numerical tests. Phase-by-phase engine status and blockers are tracked in `docs/ENGINE_PROGRESS.md`. It does **not** yet contain a complete Transformer, autograd, AdamW, trained tokenizer, vision tower, or trained checkpoint. No usable model weights are claimed to exist.
+## Training artifacts and C++ compatibility
 
-## Build and test
+The exporter writes these files together:
 
-Requires a C++20 compiler and CMake 3.20 or newer.
+- model.safetensors — weights using the exact tensor names expected by the C++ SafeTensors loader.
+- config.json — flat model configuration read by numi::load_model_config().
+- numi_tokenizer.json — the exact native tokenizer artifact used during training.
+- manifest.json — tokenizer and weight SHA-256 hashes, tensor count and initialization policy.
+- last.pt — resumable PyTorch model and optimizer state, stored separately from the inference export.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-```
+PyTorch linear matrices are transposed during export because the C++ runtime uses [input_dim, output_dim] layout. Tied embeddings do not export a separate lm_head tensor. The exporter does not guess tensor names or shapes.
+
+## Build and test the C++ runtime
+
+Requires CMake 3.20+ and a C++20 compiler.
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel 2
+    ctest --test-dir build --output-on-failure
+
+Train the native tokenizer from a UTF-8 corpus file:
+
+    ./build/numi_tokenizer_train CORPUS.txt numi_tokenizer.json 8192 2
+
+Run a trained checkpoint:
+
+    ./build/numi_chat CONFIG.json MODEL.safetensors numi_tokenizer.json
+
+The CLI supports /coder, /chat, /reset and /exit. The current C++ inference kernels are CPU-based; the two Kaggle GPUs accelerate training, not this inference executable. CUDA inference and optimized batched prefill remain future work.
 
 ## Research references
 
-- [ggml](https://github.com/ggml-org/ggml) — tensor operations and compute-backend design.
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) — C/C++ inference runtime, cache handling, and multimodal serving.
-- [rwkv.cpp](https://github.com/RWKV/rwkv.cpp) — recurrent-model inference and CPU-oriented implementation.
+The following public projects are references for training workflows and systems engineering only:
 
-These are references only. BOLT does not reuse their model weights or claim their implementation as its own.
+- https://github.com/karpathy/nanochat
+- https://github.com/huggingface/smollm
+- https://github.com/allenai/OLMo-core
+- https://github.com/ggml-org/ggml
+- https://github.com/ggml-org/llama.cpp
 
-## Source archives
-
-Use the workflow-generated `.tar.gz` release asset rather than GitHub's automatically generated source ZIP. The workflow verifies the archive and publishes a SHA-256 file alongside it. On Linux or Termux:
-
-```sh
-sha256sum -c numi-bolt-source.tar.gz.sha256
-tar -xzf numi-bolt-source.tar.gz
-```
+BOLT's model weights and tokenizer are trained independently. No pretrained artifacts from these projects are used.
