@@ -324,7 +324,10 @@ def main() -> None:
         weight_decay=args.weight_decay, fused=(device.type == "cuda"),
     )
     use_fp16_scaler = device.type == "cuda" and not torch.cuda.is_bf16_supported()
-    scaler = torch.cuda.amp.GradScaler(enabled=use_fp16_scaler)
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(enabled=SCALER_ENABLED)
     start_step = 0
     best_val = float("inf")
     if args.resume:
