@@ -32,7 +32,8 @@ Compila el entrenador C++:
 Ejecuta el entrenamiento con la muestra del corpus:
 
     !mkdir -p /kaggle/working/bolt-artifacts
-    !./build/numi_tokenizer_train /kaggle/input/TU_DATASET/tokenizer_sample.txt /kaggle/working/bolt-artifacts/numi_tokenizer.json 1024 2
+    !python training/prepare_tokenizer_sample.py --input /kaggle/input/TU_DATASET/train --output /kaggle/working/bolt-artifacts/tokenizer_sample.txt --max-chars 100000 --seed 20261230
+    !./build/numi_tokenizer_train /kaggle/working/bolt-artifacts/tokenizer_sample.txt /kaggle/working/bolt-artifacts/numi_tokenizer.json 1024 2
 
 El último argumento es la frecuencia mínima. El vocabulario final incluye los bytes de respaldo y los tokens especiales, por lo que será al menos tan grande como el objetivo indicado.
 
