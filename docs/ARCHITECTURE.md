@@ -2,45 +2,50 @@
 
 ## Identity
 
-Numi-BOLT is Numination's original C++ multimodal foundation model. One decoder backbone serves both Numination Chat and Coder. Product behavior is selected by system instructions and tools, not by swapping to a different language model.
+Numi-BOLT is Numination's original decoder-only language model. One language backbone serves both Numination Chat and Coder. Product behavior is selected by system instructions and tools, not by swapping to a different language model.
 
-BOLT is designed around three properties:
+BOLT has three intended properties:
 
-- **Bolt-fast:** bounded memory, efficient inference, incremental decoding, and cache-aware execution.
-- **Bolt-capable:** strong general language modeling with code as a first-class training domain.
-- **Bolt-vision:** images are encoded by an independently trained visual tower and projected into the same language representation space.
+- **Bolt-fast:** bounded memory, incremental decoding and cache-aware execution.
+- **Bolt-capable:** general language modeling with code as a first-class training domain.
+- **Bolt-vision:** a future visual encoder projected into the shared language representation.
 
-The name describes the engineering target; it is not a claim that speed or quality has already been measured.
+These are engineering targets, not claims of benchmark quality.
 
-## Research references (ideas only)
+## Implementation split
 
-- `ggml`: tensor layouts, compute graphs, backend abstraction, and memory-aware execution.
-- `llama.cpp`: practical C/C++ model runtime, KV cache, quantized inference, and multimodal serving.
-- `rwkv.cpp` / RWKV-7: recurrent-state alternatives and CPU-oriented inference.
-- Public model cards and papers for GQA, RoPE, RMSNorm, SwiGLU, local/global attention, and vision-language alignment.
+- C++20 provides the reference inference runtime, native tokenizer, SafeTensors loader, KV cache and interactive Chat/Coder CLI.
+- Python/PyTorch provides model autograd, random-init pretraining, supervised fine-tuning, two-GPU DDP and checkpoint export.
+- The PyTorch model mirrors the C++ inference graph. The artifact contract defines tensor names, shapes, vocabulary IDs and matrix layout.
+- The C++ runtime is CPU-based today. Kaggle GPUs accelerate the PyTorch training pipeline; they do not accelerate the C++ inference executable.
 
-These projects are references, not BOLT dependencies or sources of pretrained weights. No third-party model weights, adapters, tokenizer vocabulary, or checkpoint will initialize BOLT.
+## Research references (engineering ideas only)
 
-## Language backbone (target design)
+- ggml: tensor layouts, compute graphs, backend abstraction and memory-aware execution.
+- llama.cpp: practical C/C++ model runtime, KV cache, quantized inference and multimodal serving.
+- RWKV-7 / rwkv.cpp: alternative recurrent-state designs.
+- Public papers for GQA, RoPE, RMSNorm, SwiGLU and vision-language alignment.
 
-A pre-normalized decoder-only causal Transformer:
+These projects are references, not sources of model weights, adapters, checkpoints or tokenizer vocabularies. BOLT is initialized and trained independently.
+
+## Language backbone
+
+The implemented language path is a pre-normalized decoder-only causal Transformer:
 
 1. Token embedding.
 2. Repeated decoder blocks:
    - RMSNorm.
-   - Rotary positional embedding (RoPE).
-   - Grouped-query causal self-attention (GQA).
+   - Interleaved rotary positional embedding (RoPE).
+   - Dense causal grouped-query self-attention (GQA).
    - Residual connection.
    - RMSNorm.
    - SwiGLU feed-forward network.
    - Residual connection.
 3. Final RMSNorm and language-model head.
 
-The first research configuration alternates local-window attention with periodic global-attention blocks. This is a testable design choice, not a claim that it is universally better. The attention pattern must be validated against long-context retrieval and code-completion tests before scaling.
+The current PyTorch training path and C++ runtime use dense global causal attention. Local-window/global attention schedules, MoE and other attention variants are research extensions; they are not silently implied by the architecture or current checkpoint.
 
-The first implementation should use dense attention and a simple dense MLP. Mixture-of-Experts is explicitly deferred until the dense training path is numerically correct; adding MoE too early increases routing, balancing, and debugging complexity.
-
-## Vision path (target design)
+## Vision path (future)
 
 - Patch embedding from raw pixels.
 - Vision Transformer blocks initialized from BOLT's own random seed.
@@ -48,37 +53,48 @@ The first implementation should use dense attention and a simple dense MLP. Mixt
 - Visual tokens are inserted into the shared decoder sequence using explicit modality markers.
 - Image-text alignment and joint multimodal training are separate measured stages.
 
-OCR, object understanding, charts, and screenshots are capabilities to train and evaluate, not features implied by the architecture alone.
+The vision path is not implemented or trained by the current language-model pipeline. OCR, object understanding, charts and screenshots must be trained and evaluated before being claimed as supported capabilities.
 
-## Training requirements
+## Training pipeline
 
-- Initialize all trainable tensors from a documented seed; never load pretrained checkpoints.
-- Implement reverse-mode automatic differentiation or a verified graph-backpropagation engine.
-- Add gradient checks against finite differences before training.
-- Implement AdamW with gradient clipping, warmup, cosine decay, and checkpoint-resume tests.
-- Train the tokenizer from the approved corpus; do not borrow a pretrained vocabulary.
-- Track corpus provenance, licenses, deduplication, data mixtures, validation loss, code benchmarks, and multimodal evaluations.
-- Save checkpoints atomically with config, tokenizer version, optimizer state, step, and SHA-256 manifest.
+The training code lives under training/:
+
+- bolt.py defines the PyTorch model, native tokenizer bridge and C++ SafeTensors exporter.
+- train.py performs causal next-token pretraining from random initialization with AdamW, mixed precision, gradient accumulation, DDP, validation and resumable checkpoints.
+- sft.py performs supervised fine-tuning. It masks system/user prompt tokens and applies loss to assistant response tokens.
+- chat_format.py defines the shared System/User/Assistant conversation format for Chat and Coder.
+
+All model parameters are initialized from a documented random seed. No third-party pretrained weights, adapters, tokenizers or teacher checkpoints are loaded.
+
+The tokenizer is trained separately with the native C++ Byte-Level BPE implementation using a corpus sample. Its exact artifact is then used for both pretraining and SFT. The model vocabulary size is derived from that artifact.
+
+Dataset provenance, licenses, deduplication, data mixtures, held-out validation, benchmark metrics and checkpoint hashes must be recorded. A short Kaggle run is an engineering experiment, not evidence of production-quality language ability.
 
 ## Runtime and portability
 
-C++20 is the primary language. Keep model math, training, serialization, and inference APIs separate. CPU is the correctness baseline; optimized SIMD/GPU backends are later additions. An optional ggml backend may be evaluated for execution kernels, but it must not silently change the model definition or load external weights.
+Keep model math, training, serialization and inference APIs separate. The C++ CPU implementation is the correctness reference. The PyTorch graph is the training implementation. Cross-runtime logit comparison on identical token sequences is required before releasing a trained checkpoint.
+
+Optimized C++ SIMD/CUDA backends and batched prefill can be added later without changing the model definition or loading external weights.
 
 ## Development profile
 
-`configs/bolt-dev.json` is a deliberately small architecture smoke-test profile. It is not the intended production size and does not represent a trained checkpoint.
+configs/bolt-dev.json is a deliberately small architecture smoke-test profile. It is not the default production model configuration and does not represent a trained checkpoint. The actual training dimensions are selected through training/train.py arguments and stored in the emitted config.json.
 
 ## Milestones
 
-- [x] C++20 project, basic tensor storage, deterministic initialization, matrix multiply, RMSNorm, numerical smoke tests.
-- [ ] Tensor broadcasting, batched operations, stable softmax, RoPE, attention masks.
-- [ ] Autograd and finite-difference gradient checks.
-- [ ] AdamW and optimizer-state checkpointing.
-- [ ] Tokenizer training and corpus pipeline.
-- [ ] Decoder forward pass and next-token training.
-- [ ] Long-context and code evaluations.
+- [x] C++20 tensor core, deterministic initialization, numerical operations and tests.
+- [x] Native Byte-Level BPE tokenizer, serialization, reversibility tests and CMake integration.
+- [x] C++ causal Transformer, RoPE, GQA, SwiGLU, KV cache, generation and SafeTensors loading.
+- [x] C++ config reader and interactive Chat/Coder executable.
+- [x] PyTorch random-init language model matching the C++ tensor contract.
+- [x] Two-GPU pretraining pipeline with AdamW, mixed precision, DDP, validation and resume.
+- [x] Supervised assistant fine-tuning with prompt-label masking.
+- [x] C++-compatible checkpoint exporter, config and manifest with SHA-256.
+- [ ] Run the documented two-GPU Kaggle smoke test and record hardware metrics.
+- [ ] Train and evaluate a full corpus-backed checkpoint; verify PyTorch/C++ logit parity.
+- [ ] Long-context and code benchmarks on held-out datasets.
 - [ ] Random-init vision tower and visual projector.
 - [ ] Joint image-text training and multimodal evaluations.
-- [ ] CPU optimization, optional accelerated backends, and deployment API.
+- [ ] C++ CUDA inference backend and optimized batched prefill.
 
-A milestone is complete only when code, tests, and reproducible metrics exist in the repository.
+A completed code milestone does not mean the model has already been trained, benchmarked or shown to be useful. Keep code status and model quality as separate claims.
