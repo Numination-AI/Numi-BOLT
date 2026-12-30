@@ -142,6 +142,17 @@ Ejecuta SFT sobre el checkpoint propio de BOLT:
 
 Combina datos buenos de conversación, español, inglés, razonamiento verificable y programación. Revisa manualmente ejemplos, licencias, duplicados y contaminación de validación. Más ejemplos no significan automáticamente mejor entrenamiento.
 
+Para reanudar SFT después de una interrupción, conserva tanto el checkpoint de preentrenamiento original como la carpeta de SFT y añade --resume apuntando a last_sft.pt. Mantén el mismo tokenizador y arquitectura:
+
+    !torchrun --standalone --nproc_per_node=2 training/sft.py \
+      --data /kaggle/input/TU_DATASET_INSTRUCCIONES \
+      --tokenizer /kaggle/working/bolt-artifacts/numi_tokenizer.json \
+      --pretrained-checkpoint /kaggle/working/numi-bolt-run/last.pt \
+      --out /kaggle/working/numi-bolt-sft \
+      --resume /kaggle/working/numi-bolt-sft/last_sft.pt \
+      --steps 3000 --seq-len 1024 --batch-size 1 --grad-accum 8 --lr 5e-5
+
+
 
 ## 9. Revisar respuestas antes de exportar
 
